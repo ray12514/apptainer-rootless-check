@@ -1,0 +1,10 @@
+#!/bin/bash
+#PBS -N ap-two
+#PBS -l select=2:ncpus=1:mpiprocs=1
+#PBS -l place=scatter
+#PBS -l walltime=00:10:00
+#PBS -j oe
+set -eo pipefail
+cd "${PBS_O_WORKDIR:?Submit this script from the kit directory}"
+if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+./check mpi 2

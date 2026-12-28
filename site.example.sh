@@ -1,0 +1,28 @@
+# shellcheck shell=bash
+# Copy to site.local.sh. Use this same configuration on the login node and in jobs.
+# Put the kit and WORK on shared, executable storage. Pick a new WORK per build.
+# export WORK=/shared/scratch/$USER/apptainer-validation-01
+export REQUIRE_HOST_FIPS=1
+export JOBS=2
+
+# Load site modules, or enable the optional staged Linux amd64 Go toolchain.
+# module load go/1.26.12 squashfs-tools squashfuse
+# export USE_STAGED_GO=1
+
+# Optional user-space overlay driver when the kernel overlay path fails.
+# export OVERLAY_MODE=driver
+# To include offline Python in the build and one-node jobs, stage wheels first.
+# export RUN_PYTHON=1
+# Use your approved combined public CA bundle or leave unset for host detection.
+# export CA_BUNDLE=/shared/site/ca-bundle.pem
+
+# Match the site MPI compiler, runtime libraries, process manager and launcher.
+# module load <site-mpi>
+# export MPICC=cc
+# export MPI_BINDS=/opt/mpi:/opt/mpi:ro,/opt/fabric:/opt/fabric:ro
+# export MPI_LIBDIRS=/opt/mpi/lib:/opt/fabric/lib
+# export SRUN_MPI=pmix
+# export MPI_LAUNCHER="mpiexec -n 2"
+# To use your site's approved SIF instead of creating the minimal test image:
+# export SIF=/shared/images/site.sif
+# export SIF_SHA256=<trusted-lowercase-sha256>

@@ -1,0 +1,11 @@
+#!/bin/bash
+#PBS -N ap-one
+#PBS -l select=1:ncpus=2:mpiprocs=2
+#PBS -l walltime=00:10:00
+#PBS -j oe
+set -eo pipefail
+cd "${PBS_O_WORKDIR:?Submit this script from the kit directory}"
+if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+./check smoke
+if [[ ${RUN_PYTHON:-0} == 1 ]]; then ./check python; fi
+./check mpi 1

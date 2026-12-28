@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+ROOT=$(cd "$(dirname "$0")" && pwd -P)
+cd "$ROOT"
+die() { printf 'ERROR %s\n' "$*" >&2; exit 1; }
+# shellcheck source=scripts/release.sh
+source "$ROOT/scripts/release.sh"
+case ${1:-help} in
+    help|-h|--help)
+        cat <<'HELP'
+./check fetch [--go] [--python]   Stage archives and optional Linux amd64 Go and Python wheels
+./check host           Check runtime prerequisites only, without compiling
+./check preflight      Check build and runtime prerequisites on this host
+./check build          Build Apptainer offline and audit the installation
+./check image          Create a small SIF from local tools, offline
+./check python-image   Build a separate offline SIF with local Python 3.10+
+./check python         Install and import a pinned package inside a SIF, offline
+./check python-online  Repeat using HTTPS and the approved CA bundle
+./check smoke          Check SIF execution, user namespaces and a writable bind
+./check mpi-build      Compile the MPI proof with MPICC (default mpicc)
+./check mpi 1|2        Run two ranks inside a one- or two-node allocation
+./check report         Summarize evidence in WORK/logs
+See README.md for site configuration, FIPS scope and scheduler examples.
+HELP
+        exit ;;
+    fetch) shift; stage "$@"; exit ;;
+    host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
+    *) die "Unknown command. See ./check help" ;;
+esac
+
+WORK=${WORK:-$ROOT/work}
+[[ $WORK =~ ^/[a-zA-Z0-9_./+-]+$ ]] || die "Use an absolute WORK path without whitespace or shell metacharacters."
+if [[ $1 == report ]]; then exec bash "$ROOT/scripts/report.sh" "$WORK"; fi
+[[ $(uname -s) == Linux ]] || die "Run this stage as a regular user on Linux."
+[[ $EUID != 0 && $UID == "$EUID" ]] || die "A non-root user with matching real and effective UID is required."
+mkdir -p "$WORK"
+WORK=$(cd "$WORK" && pwd -P)
+[[ -O $WORK && $WORK =~ ^/[a-zA-Z0-9_./+-]+$ ]] || die "Choose a private work directory you own."
+[[ $(stat -c %a "$WORK") =~ ^[02]?700$ ]] || die "WORK must be private (mode 700). Choose a new path or fix its permissions."
+PREFIX=$WORK/install
+APP=$PREFIX/bin/apptainer
+STARTER=$PREFIX/libexec/apptainer/bin/starter
+IMAGE=${SIF:-$WORK/proof.sif}
+IMAGE_MANIFEST=$WORK/proof.sha256
+if [[ $1 == python* ]]; then
+    IMAGE=${SIF:-$WORK/python.sif}
+    IMAGE_MANIFEST=$WORK/python.sha256
+fi
+REQUIRE_HOST_FIPS=${REQUIRE_HOST_FIPS:-1}
+[[ $REQUIRE_HOST_FIPS =~ ^[01]$ ]] || die "REQUIRE_HOST_FIPS must be 0 or 1."
+export WORK REQUIRE_HOST_FIPS
+mkdir -p "$WORK/logs"
+# shellcheck source=scripts/build.sh
+source "$ROOT/scripts/build.sh"
+# shellcheck source=scripts/runtime.sh
+source "$ROOT/scripts/runtime.sh"
+# shellcheck source=scripts/python.sh
+source "$ROOT/scripts/python.sh"
+
+# shellcheck source=scripts/mpi.sh
+source "$ROOT/scripts/mpi.sh"
+
+main() {
+    printf 'stage=%s host=%s uid=%s utc=%s\n' "$stage_name" "$(hostname)" "$UID" "$(date -u +%FT%TZ)"
+    printf 'slurm_job=%s pbs_job=%s\n' "${SLURM_JOB_ID:-none}" "${PBS_JOBID:-none}"
+    uname -srmo
+    grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
+    grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
+    if [[ $1 == preflight || $1 == host ]]; then inventory; fi
+    host_policy
+    case $1 in
+        host) runtime_checks ;;
+        preflight)
+            runtime_checks
+            if [[ -z ${SIF:-} ]]; then
+                command -v mksquashfs || die "Load squashfs-tools for the proof SIF."
+            else
+                verify_image
+            fi
+            build_checks "$WORK/preflight-check" ;;
+        build) build_install ;;
+        image) make_image ;;
+        python-image) make_image python ;;
+        python|python-online) container_test "$1" ;;
+        smoke) smoke ;;
+        mpi-build) mpi_build ;;
+        rank) container_test mpi "$2" ;;
+        mpi) mpi_run "${2:-}" ;;
+    esac
+}
+stage_name=$1
+if [[ $1 == mpi || $1 == rank ]]; then
+    [[ ${2:-} =~ ^[12]$ ]] || die "Usage: ./check mpi 1|2"
+    stage_name=$1-$2
+fi
+log=$(mktemp "$WORK/logs/$(date -u +%Y%m%dT%H%M%SZ)-$stage_name-XXXXXXXX")
+printf 'Evidence %s\n' "$log"
+# A foreground pipeline preserves both failure status and a complete transcript.
+finish_log() {
+    local rc=$?
+    if ((rc)); then printf "FAIL %s (exit %s)\n" "$stage_name" "$rc" | tee -a "$log" >&2; fi
+}
+trap finish_log EXIT
+main "$@" 2>&1 | tee "$log"
+printf 'PASS %s\n' "$stage_name" | tee -a "$log"

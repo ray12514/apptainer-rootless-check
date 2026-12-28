@@ -1,0 +1,16 @@
+#!/bin/bash
+#PBS -N ap-build
+#PBS -l select=1:ncpus=2:mpiprocs=1
+#PBS -l walltime=00:45:00
+#PBS -j oe
+set -eo pipefail
+cd "${PBS_O_WORKDIR:?Submit this script from the kit directory}"
+if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+./check preflight
+./check build
+if [[ -z ${SIF:-} ]]; then ./check image; fi
+./check smoke
+if [[ ${RUN_PYTHON:-0} == 1 ]]; then
+    if [[ -z ${SIF:-} ]]; then ./check python-image; fi
+    ./check python
+fi
