@@ -12,6 +12,7 @@ case ${1:-help} in
 ./check fetch [--go] [--python] [--squashfuse]   Stage verified inputs
 ./check squashfuse     Build a private SquashFUSE helper if needed
 ./check verify         Verify host, build prerequisites and reference Apptainer
+./check login          Run one smoke check per runtime on an existing SIF, no MPI
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
 ./check host           Check runtime prerequisites only, without compiling
 ./check preflight      Check build and runtime prerequisites on this host
@@ -28,6 +29,7 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
+    login) [[ $# == 1 ]] || die "Usage: ./check login" ;;
     squashfuse|verify|test|host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
 esac
@@ -101,6 +103,7 @@ print(sys.version, ssl.OPENSSL_VERSION)'
             fi
             build_checks "$WORK/preflight-check"
             if [[ $1 == verify ]]; then record_system; fi ;;
+        login) login_check ;;
         test) compare_runtimes "${2:-0}" ;;
         build) build_install ;;
         image) make_image ;;

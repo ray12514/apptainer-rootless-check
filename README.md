@@ -1,12 +1,16 @@
 # Can a regular user run the site's Apptainer workloads?
 
-Use **the same SIF, account, host and workload** with both the system installation and a user-owned [Apptainer 1.6.1](https://github.com/apptainer/apptainer/releases/tag/v1.6.1) build. Start with three commands on an approved Linux build host. Each comparison writes a short Markdown report with two columns of results and the supporting logs.
+**[Start here → START-HERE.md](START-HERE.md)** for the browser-to-terminal walkthrough. It includes a [single copy-and-paste block](PASTE.md), a short Git alternative and a stopping point after the build. You can leave compute testing for later.
+
+Use **the same SIF, account, host and workload** with both the system installation and a user-owned [Apptainer 1.6.1](https://github.com/apptainer/apptainer/releases/tag/v1.6.1) build. After staging the inputs, run these commands one at a time on an approved Linux build host.
 
 ```bash
 ./check verify
 ./check build
-./check test
+./check image
 ```
+
+On the login node, use `./check login` for a short comparison where permitted. Use `./check report` to find the Markdown summary. The broader `./check test` suite is a separate step for a host that allows image builds.
 
 **Why this can work.** The compiler only needs write access to the user's own directories. At execution time Linux user namespaces let Apptainer assemble a private mount view without granting host root privileges. SquashFUSE can expose the filesystem in the SIF. The program still runs under the user's host UID. The site controls whether namespaces, FUSE, user binds and execution from shared storage are allowed. See the [upstream namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html).
 
@@ -26,10 +30,12 @@ Use **the same SIF, account, host and workload** with both the system installati
 | --- | --- |
 | `./check verify` | Checks the system executable, real user and mount namespace creation, access to FUSE, image tools, source hashes, C headers, and a compiled Go FIPS probe. Validates configured image hashes, workload paths and optional Python inputs. Records the system path, digest and build configuration. |
 | `./check build` | Builds from vendored sources with `--without-suid` under `$WORK/install`. Checks ownership, set-ID bits, absence of starter-suid, file capabilities if getcap is available, and Go metadata on the CLI and starter. |
-| `./check test` | Creates a small local SIF if needed. Compares both installations with the same image and settings, saves separate logs, and explains the result. Reuse this command on the login host after a batch build where permitted. |
+| `./check image` | Builds a new local SIF offline. Skip this step when supplying a trusted SIF and digest. |
+| `./check login` | Uses the existing SIF for one smoke test per runtime. Verifies the UID, user and mount namespaces and a writable bind. No builds or scheduler calls. |
+| `./check test` | Runs the full local comparison. Creates a small local SIF if needed, inventories features, saves separate logs and explains the result. |
 | `./check report` | Lists all attempted stages, failures, incomplete runs and the paths to comparison summaries. |
 
-If the login host restricts compilation, use `./check host` there first. Submit the build job below from the kit root. It runs the three steps together. After it passes, run only `./check test` on the login host if permitted. A test on the generated fixture includes a small local SIF rebuild. To avoid any build on a restricted login host, use an existing approved SIF as described below. Keep skipped hosts marked untested.
+If the login host restricts compilation, use `./check host` there first. On an approved build host, follow [START-HERE.md](START-HERE.md#5-verify-and-build) to stop after image creation. The optional batch build jobs run verification, the build and the full local comparison together. Return to the login host for `./check login` if permitted.
 
 To show that the account can **build a container**, leave `SIF` unset on the build host. Both installations convert the same small directory into separate SIFs and run the results. A second check rebuilds the same existing SIF with each runtime. These tests cover local image assembly without root. Installing arbitrary OS packages from a definition file can require additional host support.
 

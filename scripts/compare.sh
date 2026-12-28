@@ -111,6 +111,42 @@ pair() {
     printf '| %s | %s | %s | %s |\n' "$name" "$a" "$b" "$outcome" | tee -a "$summary"
 }
 
+# Run only the namespace and writable-bind challenge on the current host.
+# No implicit image build, CLI traversal, application scripts or MPI launch.
+login_check() {
+    local comparison summary failed=0 total=0 side
+    check_system
+    verify_install
+    [[ -f $IMAGE ]] || die "Prepare the image with ./check image on a build host or supply SIF and SIF_SHA256."
+    verify_image
+    mkdir -p "$WORK/comparisons"
+    comparison=$(mktemp -d "$WORK/comparisons/$(date -u +%Y%m%dT%H%M%SZ)-login-XXXXXXXX")
+    summary=$comparison/summary.md
+    printf 'Comparison summary %s\n' "$summary"
+    sha256sum "$IMAGE" > "$comparison/images.sha256"
+    sha256sum "$SYSTEM_BIN" "$APP" > "$comparison/binaries.sha256"
+    local ref_version user_version
+    ref_version=$("$SYSTEM_BIN" version)
+    user_version=$("$APP" version)
+    {
+        printf '# Login smoke check on %s\n\n' "$(hostname)"
+        printf 'System %s and user build %s. Host UID %s. UTC %s.\n\n' "$ref_version" "$user_version" "$UID" "$(date -u +%FT%TZ)"
+        printf 'User build APPTAINER_SUID_INSTALL=0. Host FIPS flag %s. Host check required %s.\n\n' "$(cat /proc/sys/crypto/fips_enabled 2>/dev/null || echo unknown)" "$REQUIRE_HOST_FIPS"
+        printf 'SIF SHA-256 %s\n\n' "$(cut -d" " -f1 "$comparison/images.sha256")"
+        printf '| Workload | System | User | Result |\n| --- | --- | --- | --- |\n'
+    } > "$summary"
+    pair userns-rw-bind container_test smoke
+    sha256sum -c "$comparison/images.sha256" "$comparison/binaries.sha256"
+    for side in system user; do
+        printf '\n%s runtime\n\n' "$side" >> "$summary"
+        grep -E '^(inside_uid=|root_filesystem=|Writable bind round trip passed)' \
+            "$comparison/userns-rw-bind.$side.log" | sed 's/^/    /' >> "$summary" || :
+    done
+    if ((failed)); then die "Login check failed. Review both logs in $comparison."; fi
+    printf '\nBoth runs kept the host UID, entered new user and mount namespaces and returned the writable bind challenge. This check covers one host. MPI, broader feature parity and FIPS approval remain untested.\n' >> "$summary"
+    cat "$summary"
+}
+
 # shellcheck disable=SC2016
 exercise_feature() {
     local feature=$1 scratch token

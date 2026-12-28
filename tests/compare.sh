@@ -74,5 +74,24 @@ if [[ $(uname -s) == Linux ]]; then
     check_system
     printf x >> "$SYSTEM_APPTAINER"
     if (check_system) 2>/dev/null; then die "Changed reference accepted"; fi
+
+    # A login check must only exercise the two existing runtimes and image.
+    cp /bin/true "$SYSTEM_APPTAINER"
+    IMAGE=$WORK/existing.sif
+    REQUIRE_HOST_FIPS=1
+    verify_install() { :; }
+    verify_image() { [[ $IMAGE == "$WORK/existing.sif" ]]; }
+    container_test() {
+        [[ $* == smoke ]] || die "Unexpected workload"
+        printf '%s %s\n' "$runtime_role" "$APP" >> "$WORK/ran"
+        echo 'Writable bind round trip passed'
+    }
+    if (login_check) >/dev/null 2>&1; then die "Missing SIF accepted"; fi
+    [[ ! -e $WORK/ran && ! -e $IMAGE ]]
+    touch "$IMAGE"
+    login_check > "$WORK/login.out"
+    printf 'system %s\nuser %s\n' "$SYSTEM_APPTAINER" "$APP" > "$WORK/expected"
+    cmp "$WORK/expected" "$WORK/ran"
+    grep -Fq '| userns-rw-bind | PASS | PASS | MATCH |' "$WORK/login.out"
 fi
 echo "PASS comparison tests"

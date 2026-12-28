@@ -63,4 +63,6 @@ The [Apptainer MPI guide](https://apptainer.org/docs/user/main/mpi.html) covers 
 
 ## Development checks
 
+After changing scripts, sources or job templates, run `python3 tools/make_paste.py` to regenerate [PASTE.md](PASTE.md). Run `./tests/paste.sh` to check that the published block matches the source, survives interactive Bash, detects a changed file and refuses to overwrite an existing directory.
+
 `./tests/test.sh` checks script syntax, digest and metadata failures, mock scheduler argument construction, missing results and report handling. `./tests/compare.sh` exercises both directions of a failed comparison, help parsing, image drift and duplicate labels. On Linux it also rejects a self-comparison and a changed reference. Its simulated failures are intentional. `tests/integration.sh` is for a dedicated, prepared single-host Linux lab with the staged amd64 toolchain and MPICH. Give it a fresh `WORK`. Its final two-host request must fail when both ranks are on the same host. It never submits jobs.

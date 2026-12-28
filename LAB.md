@@ -2,6 +2,16 @@
 
 **28 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
 
+## Login check from the browser instructions
+
+The [paste block](PASTE.md) recreated 21 files in interactive Bash. A clean offline build following [START-HERE.md](START-HERE.md) used staged Go 1.26.12 and the Apptainer 1.6.1 release source. UID 1001 owned the CLI and starter. Both had mode 0755 and the build reported `APPTAINER_SUID_INSTALL=0`. The same user created `proof.sif` from local programs.
+
+| Login check | System 1.5.3 | User 1.6.1 | Result |
+| --- | --- | --- | --- |
+| Host UID preserved, new user and mount namespaces, writable bind round trip | PASS | PASS | MATCH |
+
+The successful login check used a single SIF with SHA-256 `81c6e40661439ce5a4a4db394fc96202008858489dc79ad6057cde1f9fb7a013`. A deliberate attempt before creating the image stopped as expected. Neither attempt built an image or launched MPI. This was a single-host rehearsal. The lab selected the FUSE overlay driver. Its missing host FIPS flag stopped the default check, so the rehearsal used `REQUIRE_HOST_FIPS=0`. The Go probe and binary metadata checks remained enabled.
+
 ## Side-by-side comparison
 
 UID 1001 built Apptainer 1.6.1 from source in a private directory and ran the same workloads with a separately provisioned Apptainer 1.5.3 under `/usr`. Both reported `APPTAINER_SUID_INSTALL=0`. The account built a local SIF and ran it without sudo. The UID stayed 1001 while the user and mount namespace IDs changed. The host FIPS flag was unavailable. These lab runs explicitly set `REQUIRE_HOST_FIPS=0`.
