@@ -1,33 +1,27 @@
-# Copy from GitHub to a remote terminal
+# Build Apptainer directly on your HPC host
 
-**Goal for today** — verify the host, build Apptainer and a small SIF as your own account, then optionally try that SIF once with each installation on the login node. No job submissions, MPI, Python packages or registry pulls are part of this walkthrough.
+Open this page in your browser and SSH into the target Linux host. **Copy the short Bash blocks below into that terminal, one at a time.** The host downloads the kit and Apptainer source directly from GitHub. No GitHub sign-in, manual file transfer or sudo is required.
 
-Use Bash as a regular Linux user. Start in a writable, executable project directory with a few GB free and a path without spaces. Use shared storage if you plan to test compute nodes later. Run each block separately. **Stop on an error.** Keep the browser open to this page.
+## 1 Download the kit and Apptainer
 
-## 1 Put the kit on the host
-
-Choose **one** method.
-
-- **Copy and paste only** — open [PASTE.md](PASTE.md) in another browser tab. Use the copy button on its single code block, paste it into Bash, and press Enter. Wait for `PASS setup`. This method needs no Git, SSH key, token or network access to create the scripts. The Apptainer source archive is a separate input in step 4.
-- **Git available and GitHub reachable** — paste the short command below. No GitHub sign-in is required.
+Start in a writable project directory with a few GB free where you can run programs. Use a path without spaces on shared storage if you'll test compute nodes later. The first block needs Git and curl.
 
 ```bash
-GIT_TERMINAL_PROMPT=0 git clone --depth 1 https://github.com/ray12514/apptainer-rootless-check.git
-```
-
-- **Offline kit already transferred** — extract `apptainer-rootless-check-linux-amd64.tar.gz` on shared storage and proceed to step 2. Use the approved site transfer route. The generic GitHub source ZIP contains only the project files.
-
-All three methods expect a new directory named `apptainer-rootless-check`. For an existing installation, resume in that directory. The paste block refuses to overwrite it.
-
-## 2 Enter the kit
-
-```bash
+git clone https://github.com/ray12514/apptainer-rootless-check.git &&
 cd apptainer-rootless-check &&
-pwd -P &&
-./check help
+./check fetch
 ```
 
-Save the printed absolute path for your next session. Load your usual site modules for Apptainer, a C compiler, Go, SquashFS and SquashFUSE. [SITE.md](SITE.md#platform-requirements) lists the required headers and libraries. Put any site-specific module loads and settings into the private file `site.local.sh` if you need them again.
+- `git clone` downloads the scripts, test programs and job templates from this public repository.
+- `./check fetch` downloads the [Apptainer 1.6.1 source release](https://github.com/apptainer/apptainer/releases/tag/v1.6.1) from the Apptainer project's GitHub releases. It checks the SHA-256 and saves `dist/apptainer-1.6.1.tar.gz`.
+
+Wait for `Verified`. **You're now inside `apptainer-rootless-check`.** Stay there for the remaining steps. Stop if a command fails.
+
+Already cloned this repo? In the existing checkout, use `git pull --ff-only && ./check fetch` before a new run. To resume an existing build, return to its directory and keep the same version.
+
+## 2 Load your site environment
+
+Load the site's Apptainer, C compiler, SquashFS tools and SquashFUSE modules as usual. Module names vary by site. See [site prerequisites](SITE.md#platform-requirements) for the required headers and libraries. The next block creates your local settings file if needed and shows the system Apptainer path.
 
 ```bash
 if [[ ! -e site.local.sh ]]; then cp site.example.sh site.local.sh; fi
@@ -35,7 +29,7 @@ source ./site.local.sh
 command -v apptainer
 ```
 
-If no site installation is available, the [standalone instructions](#without-a-system-installation) below cover that case.
+The last command should print the system Apptainer path. If your site has no Apptainer, follow [Without a system installation](#without-a-system-installation). You can save your module commands in `site.local.sh` for future sessions.
 
 ## 3 Check the host
 
@@ -43,63 +37,51 @@ If no site installation is available, the [standalone instructions](#without-a-s
 ./check host
 ```
 
-Look for `PASS host`. This checks the host FIPS setting, actual namespace creation, FUSE access and mount helpers. It does no compilation. If a helper is missing, see [Private SquashFUSE helper](SITE.md#private-squashfuse-helper). Keep the default host FIPS check enabled on site. See [FIPS evidence](SITE.md#fips-evidence-and-the-go-toolchain) for a failed or missing flag.
+Look for `PASS host`. This checks host FIPS mode, user and mount namespaces, FUSE access and mount helpers without compiling. Keep the host FIPS check enabled on site. See [FIPS checks](SITE.md#fips-evidence-and-the-go-toolchain) or [SquashFUSE setup](SITE.md#private-squashfuse-helper) if it stops here.
 
-**Use a host where compilation is permitted for steps 4 and 5.** If you change hosts, use the same kit path, reload the modules, source `./site.local.sh` and repeat the host check. If the site only permits builds on a compute node, pause here until you have an allocation.
+## 4 Select Go
 
-## 4 Stage the source
+Use the site's approved Go 1.26.10 or newer if available. Check the loaded version with `go version` and proceed to step 5.
 
-Choose one Go toolchain allowed by the site. Both options verify existing archives in `dist/` and download only missing files over HTTPS. A preloaded kit can run entirely offline.
-
-**Site Go 1.26.10 or newer**
-
-```bash
-go version && ./check fetch
-```
-
-**Staged Go 1.26.12 for Linux x86_64** if the site permits this toolchain
+If you need Go and your site approves the upstream Linux x86_64 toolchain, this optional block downloads Go 1.26.12 from Google, verifies the archive and selects it for this session.
 
 ```bash
 ./check fetch --go && export USE_STAGED_GO=1
 ```
 
-If using the staged compiler again, put `export USE_STAGED_GO=1` in `site.local.sh`. For a site-approved CA bundle see [SITE.md](SITE.md#system-or-dod-ca-certificates).
-
-### If the terminal cannot download
-
-Use the browser on your connected machine to download [the Apptainer 1.6.1 source release](https://github.com/apptainer/apptainer/releases/download/v1.6.1/apptainer-1.6.1.tar.gz) and, only if you selected staged Go, [Go 1.26.12 for Linux x86_64](https://dl.google.com/go/go1.26.12.linux-amd64.tar.gz). The Apptainer release includes vendored dependencies. Keep the original filenames.
-
-On the cluster run `mkdir -p dist` from the kit directory. Use the approved transfer process to put the archives there, then repeat your chosen fetch block. It will verify the [pinned hashes](scripts/release.sh) locally. With neither network access nor a way to stage the source, you can still complete the host check.
+To keep that choice across sessions, add `export USE_STAGED_GO=1` to `site.local.sh`. The [site guide](SITE.md#fips-evidence-and-the-go-toolchain) explains Go and FIPS requirements.
 
 ## 5 Verify and build
+
+Run this step where the site allows compilation. Leave `SIF` unset to create a small container. Verification checks the system executable, headers, Go FIPS probe and source hash.
 
 ```bash
 ./check verify
 ```
 
-Wait for `PASS verify`. This checks the system binary, source, compiler, headers, Go FIPS probe and runtime prerequisites. Then build Apptainer in your own directory.
+After `PASS verify`, build Apptainer under your own account.
 
 ```bash
 ./check build
 ```
 
-Look for `APPTAINER_SUID_INSTALL=0` and `PASS build`. Leave `SIF` unset for this walkthrough. Create the tiny test container from local programs.
+After `APPTAINER_SUID_INSTALL=0` and `PASS build`, create the SIF from local programs.
 
 ```bash
 ./check image
 ```
 
-**You can stop at `PASS image`.** The defaults are `work/install/bin/apptainer` and `work/proof.sif`. A custom `WORK` changes both paths. Keep this build directory and its images private. Reuse a completed build in step 6. To start another build, choose a new `WORK`.
+**You can stop at `PASS image`.** By default your executable is `work/install/bin/apptainer` and the image is `work/proof.sif`. Keep the build directory private. To start another build, choose a new `WORK`.
 
 ## 6 Run the login check
 
-Use the login host only where local container execution is allowed. In a new session, return to the saved kit path, load the same modules and source `./site.local.sh`. The system executable path and digest must match step 5.
+Where permitted, run this on the login host. In a new session, return to the same kit directory, load the same modules and run `source ./site.local.sh`. The system executable path and digest must match step 5.
 
 ```bash
 ./check login
 ```
 
-Look for `MATCH` and `PASS login`. This command runs the same SIF with each installation, once per runtime. It checks that your UID stays unchanged, that both namespace IDs change and that a file written inside the container reaches the host. It does no compilation or image creation. It never requests compute nodes.
+Look for `MATCH` and `PASS login`. Both installations run the same SIF and check the UID, namespace changes and a writable bind. This command does no compilation or image creation and submits no jobs.
 
 ## 7 Read the results
 
@@ -107,10 +89,14 @@ Look for `MATCH` and `PASS login`. This command runs the same SIF with each inst
 ./check report
 ```
 
-The report lists every attempt. Open the `summary.md` path printed beside the login check for the two results and namespace evidence. Review hostnames, job IDs and paths before sharing. A login pass covers one workload on one host. Other features and formal FIPS approval remain open.
+Open the `summary.md` path printed beside the login check. Review hostnames, job IDs and paths before sharing. A login pass covers one workload on one host. Other features and formal FIPS approval remain open.
 
-**Later** — use [README.md → Use the containers you actually run](README.md#use-the-containers-you-actually-run) for site workloads and [README.md → Compare compute nodes](README.md#compare-compute-nodes) for Slurm and PBS. The commands `./check test 1` and `./check test 2` are MPI tests for allocations. Save them for that stage.
+Save [site workload comparisons](README.md#use-the-containers-you-actually-run) and [Slurm or PBS compute tests](README.md#compare-compute-nodes) for later. The `./check test 1` and `./check test 2` commands use MPI allocations.
 
 ## Without a system installation
 
-Complete the host check and staging in steps 3 and 4. Use `./check preflight` in place of `./check verify` and continue with `./check build` and `./check image`. Run `./check smoke` in place of `./check login`. This proves the user build runs by itself. A side-by-side comparison needs a reference installation.
+Use `./check preflight` in place of `./check verify` and continue with `./check build` and `./check image`. Use `./check smoke` in place of `./check login`. A side-by-side comparison needs a reference installation.
+
+## Other ways to get the kit
+
+If Git is unavailable, [PASTE.md](PASTE.md) recreates the scripts in a new directory. After `PASS setup`, run `cd apptainer-rootless-check && ./check fetch` and continue at [step 2](#2-load-your-site-environment). If you already extracted the complete offline kit, enter its directory and run `./check fetch` to verify the source already in `dist/`.

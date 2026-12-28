@@ -18,7 +18,7 @@ Use the **copy button** on the one block below. Paste into Bash in a writable, e
 
 This writes the scripts, source files and job templates into a **new** `apptainer-rootless-check` directory. It checks the files and stops. It never downloads dependencies, builds software, changes shell settings in your login session or submits jobs. The large source archives still need an approved download or transfer.
 
-After `PASS setup` go to [START-HERE.md, Step 2](START-HERE.md#2-enter-the-kit). [Generator](tools/make_paste.py)
+After `PASS setup` run `cd apptainer-rootless-check && ./check fetch` to download and verify the source, then go to [START-HERE.md, Step 2](START-HERE.md#2-load-your-site-environment). [Generator](tools/make_paste.py)
 
 ```bash
 bash <<'END_APPTAINER_KIT'

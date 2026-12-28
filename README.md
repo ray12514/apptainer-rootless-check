@@ -1,22 +1,20 @@
 # Can a regular user run the site's Apptainer workloads?
 
-**[Start here → START-HERE.md](START-HERE.md)** for the browser-to-terminal walkthrough. It includes a [single copy-and-paste block](PASTE.md), a short Git alternative and a stopping point after the build. You can leave compute testing for later.
-
-Use **the same SIF, account, host and workload** with both the system installation and a user-owned [Apptainer 1.6.1](https://github.com/apptainer/apptainer/releases/tag/v1.6.1) build. After staging the inputs, run these commands one at a time on an approved Linux build host.
+**[Start here → START-HERE.md](START-HERE.md)**. SSH into your Linux host and paste this block into Bash in a writable project directory. The first command gets the scripts from this public repo. The last command downloads and verifies [Apptainer 1.6.1](https://github.com/apptainer/apptainer/releases/tag/v1.6.1) from the upstream GitHub release.
 
 ```bash
-./check verify
-./check build
-./check image
+git clone https://github.com/ray12514/apptainer-rootless-check.git &&
+cd apptainer-rootless-check &&
+./check fetch
 ```
 
-On the login node, use `./check login` for a short comparison where permitted. Use `./check report` to find the Markdown summary. The broader `./check test` suite is a separate step for a host that allows image builds.
+When you see `Verified`, **[continue at step 2](START-HERE.md#2-load-your-site-environment)** to check your host and build as a regular user. Stop after image creation or run `./check login` to compare both installations on the same host with the same SIF. Save compute testing for later.
 
 **Why this can work.** The compiler only needs write access to the user's own directories. At execution time Linux user namespaces let Apptainer assemble a private mount view without granting host root privileges. SquashFUSE can expose the filesystem in the SIF. The program still runs under the user's host UID. The site controls whether namespaces, FUSE, user binds and execution from shared storage are allowed. See the [upstream namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html).
 
 ## Prepare once
 
-1. Extract the offline kit on shared executable storage, or clone this repository on a connected machine and run `./check fetch --go --python --squashfuse`. Transfer the directory **including `dist/`** via the approved site process. The staged Go 1.26.12 is for Linux x86_64. Omit `--go` if using site Go. The other flags stage the optional offline Python wheels and SquashFUSE source.
+1. Use the download block above on the target host. Optional flags for `./check fetch` include `--go` for Linux x86_64 Go, `--python` for the test wheels and `--squashfuse` for the helper source. Existing archives are checked and reused.
 2. Load the site Apptainer and build modules. Copy `site.example.sh` to `site.local.sh` and edit the module lines and paths for the cluster. Run `source ./site.local.sh` in Bash before manual commands. Batch jobs source this file themselves.
 3. The system reference defaults to `apptainer` on PATH. If necessary, set `SYSTEM_APPTAINER` to the absolute site binary. Keep the same module and path across nodes. Use a fresh private `WORK` per build, defaulting to `work/` under the kit. Keep the kit and `WORK` at the same absolute paths across nodes.
 4. Use an approved Go 1.26.10+ toolchain. Set `export USE_STAGED_GO=1` to select the staged Go. Default `REQUIRE_HOST_FIPS=1` stops if the host flag is missing or off. For a clearly labeled lab only, `REQUIRE_HOST_FIPS=0` leaves the Go module and FIPS-on build checks in place. A successful test is evidence for the tested configuration. Formal compliance requires separate review.
