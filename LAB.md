@@ -2,6 +2,38 @@
 
 **28 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
 
+## Side-by-side comparison
+
+UID 1001 built Apptainer 1.6.1 from source in a private directory and ran the same workloads with a separately provisioned Apptainer 1.5.3 under `/usr`. Both reported `APPTAINER_SUID_INSTALL=0`. The account built a local SIF and ran it without sudo. The UID stayed 1001 while the user and mount namespace IDs changed. The host FIPS flag was unavailable. These lab runs explicitly set `REQUIRE_HOST_FIPS=0`.
+
+| Workload group | Packaged 1.5.3 | User 1.6.1 |
+| --- | --- | --- |
+| Local SIF creation, execution, repacking, binds, temporary overlay and Python | 11/12 | 12/12 |
+| Existing Python SIF selected by digest, no image build | 10/10 | 10/10 |
+| One host including Python and two connected MPI ranks | 11/11 | 11/11 |
+| Two isolated Docker hosts including one MPI rank each | 8/8 | 8/8 |
+
+The groups repeat some checks. In both MPI runs each rank received its peer's value and the sum was 3. The two Docker hosts shared one VM and kernel. Each launched a real MPI process inside Apptainer. The additional application case used a locally generated Python SIF with a separate arithmetic assertion.
+
+**The one remaining failure** occurred on 1.5.3 during extraction for the SIF-to-SIF rebuild. The nested `/proc` mount returned `operation not permitted`. Both versions successfully built and executed a SIF from the same directory. The local comparison returned a nonzero status to preserve the reference failure.
+
+**A missing capability surfaced on the first pass.** With the distribution's SquashFUSE 0.1.105, writing under `--writable-tmpfs` failed only on the user build. Building SquashFUSE 0.6.5 as the ordinary user and selecting it for that runtime resolved the failure. The disposable reference image was provisioned with `enable overlay = driver`. The user build used `OVERLAY_MODE=driver`. The kit leaves system configuration untouched.
+
+**Inventory differences still matter.** Only the packaged installation supplied `fuse2fs`, `gocryptfs` and `proot` in the discovered paths. The reference listed one additional option, `--build-config`. Both accepted it, though 1.6.1 hid it from help. The user build advertised 22 additional command or option entries. The results establish coverage for the workloads shown. They leave encrypted images, EXT filesystems, GPUs and other site features open.
+
+SHA-256 identifiers for the side-by-side run
+
+```text
+2cbfdcbc53a0a1eb56a1327cc42c4cfbdb48beaa03b9a26547df9e4556d3b673  system apptainer
+35f2045a8e417ed90b7e9989c3f89350b8e99913226509e9f53c11d76f6cdc32  user apptainer
+a4c0a8d1d0bf318d1bd66e241dc29b60b99d2489d5f761b094015ae507fc9d85  user starter
+64b2f53f6c583c2747f75b77ec5571dcde148e66457b28b62ec2823f8bef4424  private squashfuse_ll
+f8046d5725aad992ec4f6f87e108e2639ea72cef204606d1dfea4bdeefca534a  proof.sif
+1896b615d1cac59e9eb3b78fded2d7e22b69a753b91f50658adb8b94cdaca4d4  python.sif
+```
+
+## Earlier standalone run
+
 An ordinary Linux account built Apptainer from the verified source release, created two local SIF images, ran a shell and Python, and completed a two-rank MPI exchange. The test required preconfigured user namespaces and FUSE. The account never invoked sudo. No system Apptainer was on PATH.
 
 | Check | Observed result |
@@ -15,7 +47,7 @@ An ordinary Linux account built Apptainer from the verified source release, crea
 | One host | Two MPICH ranks exchanged 1 and 2, then reduced to 3. Requesting two distinct hosts on the same host failed as intended. |
 | Two isolated hosts | One rank in each of two Docker containers, each running the new Apptainer inside it. Distinct hostnames and network namespaces, MPICH over TCP, correct exchange and sum of 3. Both shared the same physical computer and kernel. |
 
-## Conditions that changed the result
+### Conditions that changed the result
 
 The lab base image was provisioned separately with development libraries, MPICH, SquashFS and FUSE tools. Docker's default policy blocked the namespace probe and had no FUSE device. The disposable outer containers ran as UID 1001 with all capabilities dropped and no-new-privileges set. They exposed `/dev/fuse` and used a container-specific seccomp exception to allow nested namespaces. This setup did not change cluster policy or the Mac's system configuration.
 
@@ -23,7 +55,7 @@ A private build umask initially left image directories inaccessible. The image g
 
 UCX's default local shared-memory transport could not open peer file descriptors across separate user namespaces. The one-host lab used `UCX_TLS=sysv,self,tcp`. The two-host lab used `UCX_TLS=tcp,self` over an isolated internal bridge. MPICH Hydra launched the ranks manually. The same executable and image digests were checked on both hosts.
 
-## Final build identifiers
+### Standalone build identifiers
 
 These SHA-256 values identify this run. Different absolute prefixes or build inputs can change the output.
 

@@ -5,6 +5,8 @@ SOURCE_SHA=93f6ac63d59ab68ec618b857c38be8faf7e12d857c1129c40e01661fa39ba8b9
 GO_ARCHIVE=go1.26.12.linux-amd64.tar.gz
 GO_SHA=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
 
+SQUASH_ARCHIVE=squashfuse-0.6.5.tar.gz
+SQUASH_SHA=d7c324bd320c4e36de72b2b9db1d5c04c7c04ec57b03c29c7a4870e1ec58a018
 PIP_WHEEL=pip-26.3.1-py3-none-any.whl
 PIP_SHA=5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb
 PIP_URL=https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/$PIP_WHEEL
@@ -38,12 +40,13 @@ fetch() {
 stage() {
     local flag
     for flag in "$@"; do
-        [[ $flag == --go || $flag == --python ]] || die "Usage: ./check fetch [--go] [--python]"
+        [[ $flag == --go || $flag == --python || $flag == --squashfuse ]] || die "Usage: ./check fetch [--go] [--python] [--squashfuse]"
     done
     fetch "https://github.com/apptainer/apptainer/releases/download/v$VERSION/$ARCHIVE" "$SOURCE_SHA"
     for flag in "$@"; do
         case $flag in
             --go) fetch "https://dl.google.com/go/$GO_ARCHIVE" "$GO_SHA" ;;
+            --squashfuse) fetch "https://github.com/vasi/squashfuse/archive/0.6.5/$SQUASH_ARCHIVE" "$SQUASH_SHA" ;;
             --python)
                 fetch "$PIP_URL" "$PIP_SHA"
                 fetch "$IDNA_URL" "$IDNA_SHA" ;;

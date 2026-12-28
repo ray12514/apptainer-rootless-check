@@ -125,3 +125,21 @@ build_install() {
     sha256sum "$APP" "$STARTER" "$WORK/fips-check" > "$WORK/installation.sha256"
     cat "$WORK/installation.sha256"
 }
+
+# Build only the helper used to mount SIF files. It stays separate from
+# both runtime installations and can be staged before the first preflight.
+build_squashfuse() {
+    local tree bin=$WORK/squashfuse/bin/squashfuse_ll
+    [[ ! -e $bin ]] || die "A private SquashFUSE helper is already installed."
+    verify "$ROOT/dist/$SQUASH_ARCHIVE" "$SQUASH_SHA"
+    tree=$(mktemp -d "$WORK/squash-source.XXXXXXXX")
+    tar -xzf "$ROOT/dist/$SQUASH_ARCHIVE" -C "$tree"
+    (
+        cd "$tree/squashfuse-0.6.5" || exit
+        ./autogen.sh
+        ./configure --enable-multithreading --prefix="$WORK/squashfuse"
+        make squashfuse_ll
+        install -D -m 0755 squashfuse_ll "$bin"
+    )
+    sha256sum "$bin" | tee "$WORK/squashfuse.sha256"
+}

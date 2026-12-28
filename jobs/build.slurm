@@ -9,6 +9,13 @@
 set -eo pipefail
 cd "${SLURM_SUBMIT_DIR:?Submit this script from the kit directory}"
 if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then
+    ./check verify
+    ./check build
+    ./check test
+    exit
+fi
+
 ./check preflight
 ./check build
 if [[ -z ${SIF:-} ]]; then ./check image; fi

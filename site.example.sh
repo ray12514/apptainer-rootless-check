@@ -11,7 +11,7 @@ export JOBS=2
 
 # Optional user-space overlay driver when the kernel overlay path fails.
 # export OVERLAY_MODE=driver
-# To include offline Python in the build and one-node jobs, stage wheels first.
+# To include offline Python in the comparisons, stage wheels first.
 # export RUN_PYTHON=1
 # Use your approved combined public CA bundle or leave unset for host detection.
 # export CA_BUNDLE=/shared/site/ca-bundle.pem
@@ -26,3 +26,9 @@ export JOBS=2
 # To use your site's approved SIF instead of creating the minimal test image:
 # export SIF=/shared/images/site.sif
 # export SIF_SHA256=<trusted-lowercase-sha256>
+
+# Comparison mode. Use the same module on login, build and compute nodes.
+# export SYSTEM_APPTAINER=/usr/bin/apptainer
+# export SITE_CASES=/absolute/path/to/site-cases.local
+# Set to 0 for the original standalone scheduler jobs without a reference.
+export COMPARE_SYSTEM=1

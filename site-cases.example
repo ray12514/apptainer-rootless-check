@@ -1,0 +1,5 @@
+# Copy to site-cases.local. Use the actual SHA-256 of each approved SIF.
+# label|sha256|absolute SIF path|optional absolute assertion script|optional mode
+# analysis|<sha256>|/shared/images/analysis.sif|/shared/tests/analysis.sh
+# gpu|<sha256>|/shared/images/accelerated.sif|/shared/tests/check-devices.sh|nv
+# solver|<sha256>|/shared/images/solver.sif

@@ -31,6 +31,12 @@ The kit creates new images and installation prefixes. It refuses to overwrite an
 
 If the SIF mounts but execution returns `invalid argument` under a nested kernel overlay, try `export OVERLAY_MODE=driver` after loading `fuse-overlayfs`. This selects the image driver in a per-run configuration and records the root filesystem type. Default mode follows Apptainer's settings. An extraction-only run would provide weaker evidence about direct SIF use.
 
+## Private SquashFUSE helper
+
+The [Apptainer 1.6.1 RPM recipe](https://github.com/apptainer/apptainer/blob/v1.6.1/dist/rpm/apptainer.spec.in) provides a reference for the helper version. The kit pins [SquashFUSE 0.6.5](https://github.com/vasi/squashfuse/tree/0.6.5) by SHA-256. Stage it with `./check fetch --squashfuse` on a connected host. The complete offline kit includes the archive.
+
+On the build host load autoconf, automake, libtool, pkg-config, a C compiler, make, FUSE 3 development files and compression libraries. Include zlib for the demo images and the relevant development files for the site's image compression formats, such as XZ or Zstandard. Run `./check squashfuse` as yourself with the same `WORK`. It builds only `squashfuse_ll`, installs it under `$WORK/squashfuse/bin` and records its digest. The kit selects this directory for user runs only. Check `user.helpers` and repeat the failed workload. This does not grant access to `/dev/fuse` or change the system installation.
+
 ## System or DoD CA certificates
 
 By default the Python checks use the first readable system bundle among the common RHEL, SUSE and Debian locations in [scripts/python.sh](scripts/python.sh). To use another approved bundle, set
@@ -57,4 +63,4 @@ The [Apptainer MPI guide](https://apptainer.org/docs/user/main/mpi.html) covers 
 
 ## Development checks
 
-`./tests/test.sh` checks script syntax, digest and metadata failures, mock scheduler argument construction, missing results and report handling. `tests/integration.sh` is for a dedicated, prepared single-host Linux lab with the staged amd64 toolchain and MPICH. Give it a fresh `WORK`. Its final two-host request must fail when both ranks are on the same host. It never submits jobs.
+`./tests/test.sh` checks script syntax, digest and metadata failures, mock scheduler argument construction, missing results and report handling. `./tests/compare.sh` exercises both directions of a failed comparison, help parsing, image drift and duplicate labels. On Linux it also rejects a self-comparison and a changed reference. Its simulated failures are intentional. `tests/integration.sh` is for a dedicated, prepared single-host Linux lab with the staged amd64 toolchain and MPICH. Give it a fresh `WORK`. Its final two-host request must fail when both ranks are on the same host. It never submits jobs.

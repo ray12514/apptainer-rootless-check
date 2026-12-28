@@ -26,7 +26,9 @@ mpi_run() {
     printf 'Launcher: '; printf '%q ' "${launcher[@]}"; echo
     output=$(mktemp "$WORK/mpi-result.XXXXXXXX")
     # Verify the launcher's output as well as its exit code.
-    "${launcher[@]}" "$ROOT/check" rank "$nodes" 2>&1 | tee "$output"
+    local -a task=("$ROOT/check" rank "$nodes")
+    if [[ ${runtime_role:-user} == system ]]; then task+=(system); fi
+    "${launcher[@]}" "${task[@]}" 2>&1 | tee "$output"
     grep -Fq "MPI_RESULT=PASS expected_nodes=$nodes actual_nodes=$nodes " "$output" ||
         die "No successful MPI collective with the requested placement."
     [[ $(grep -c 'Writable bind round trip passed' "$output") == 2 ]] ||

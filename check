@@ -9,7 +9,10 @@ source "$ROOT/scripts/release.sh"
 case ${1:-help} in
     help|-h|--help)
         cat <<'HELP'
-./check fetch [--go] [--python]   Stage archives and optional Linux amd64 Go and Python wheels
+./check fetch [--go] [--python] [--squashfuse]   Stage verified inputs
+./check squashfuse     Build a private SquashFUSE helper if needed
+./check verify         Verify host, build prerequisites and reference Apptainer
+./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
 ./check host           Check runtime prerequisites only, without compiling
 ./check preflight      Check build and runtime prerequisites on this host
 ./check build          Build Apptainer offline and audit the installation
@@ -25,7 +28,7 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
-    host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
+    squashfuse|verify|test|host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
 esac
 
@@ -61,35 +64,65 @@ source "$ROOT/scripts/python.sh"
 # shellcheck source=scripts/mpi.sh
 source "$ROOT/scripts/mpi.sh"
 
+# shellcheck source=scripts/compare.sh
+source "$ROOT/scripts/compare.sh"
+runtime_role=user
+
 main() {
     printf 'stage=%s host=%s uid=%s utc=%s\n' "$stage_name" "$(hostname)" "$UID" "$(date -u +%FT%TZ)"
     printf 'slurm_job=%s pbs_job=%s\n' "${SLURM_JOB_ID:-none}" "${PBS_JOBID:-none}"
     uname -srmo
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
-    if [[ $1 == preflight || $1 == host ]]; then inventory; fi
+    if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
     host_policy
     case $1 in
+        squashfuse) build_squashfuse ;;
         host) runtime_checks ;;
-        preflight)
+        preflight|verify)
+            if [[ $1 == verify ]]; then resolve_system; fi
             runtime_checks
             if [[ -z ${SIF:-} ]]; then
                 command -v mksquashfs || die "Load squashfs-tools for the proof SIF."
             else
-                verify_image
+                if [[ $1 == verify ]]; then APP=$SYSTEM_BIN verify_image; else verify_image; fi
             fi
-            build_checks "$WORK/preflight-check" ;;
+            if [[ $1 == verify && -n ${SITE_CASES:-} ]]; then site_cases verify; fi
+            if [[ ${RUN_PYTHON:-0} == 1 ]]; then
+                select_ca
+                verify "$ROOT/dist/$PIP_WHEEL" "$PIP_SHA"
+                verify "$ROOT/dist/$IDNA_WHEEL" "$IDNA_SHA"
+                if [[ -z ${SIF:-} ]]; then
+                    python3 -I -S -c 'import sys, ssl, sysconfig
+if sys.version_info < (3, 10) or sys.implementation.name != "cpython":
+    raise SystemExit("Load CPython 3.10+ for the Python image.")
+print(sys.version, ssl.OPENSSL_VERSION)'
+                fi
+            fi
+            build_checks "$WORK/preflight-check"
+            if [[ $1 == verify ]]; then record_system; fi ;;
+        test) compare_runtimes "${2:-0}" ;;
         build) build_install ;;
         image) make_image ;;
         python-image) make_image python ;;
         python|python-online) container_test "$1" ;;
         smoke) smoke ;;
         mpi-build) mpi_build ;;
-        rank) container_test mpi "$2" ;;
+        rank)
+            if [[ ${3:-user} == system ]]; then
+                check_system
+                runtime_role=system
+                APP=$SYSTEM_BIN
+            fi
+            container_test mpi "$2" ;;
         mpi) mpi_run "${2:-}" ;;
     esac
 }
 stage_name=$1
+if [[ $1 == test && $# -gt 1 ]]; then
+    [[ $# == 2 && $2 =~ ^[12]$ ]] || die "Usage: ./check test [1|2]"
+    stage_name=test-$2
+fi
 if [[ $1 == mpi || $1 == rank ]]; then
     [[ ${2:-} =~ ^[12]$ ]] || die "Usage: ./check mpi 1|2"
     stage_name=$1-$2

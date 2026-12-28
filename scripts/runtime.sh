@@ -1,6 +1,13 @@
 # shellcheck shell=bash
 runtime_checks() {
-    local bad=0
+    local bad=0 libexec
+    if [[ -f $WORK/squashfuse.sha256 && ${runtime_role:-user} == user ]]; then
+        sha256sum -c "$WORK/squashfuse.sha256"
+        if [[ $PATH != "$WORK/squashfuse/bin:"* ]]; then export PATH=$WORK/squashfuse/bin:$PATH; fi
+    elif [[ ${runtime_role:-user} == system ]]; then
+        libexec=$("$APP" buildcfg LIBEXECDIR)
+        if [[ -d $libexec/apptainer/bin ]]; then export PATH=$libexec/apptainer/bin:$PATH; fi
+    fi
     if unshare -Ur -m true; then echo "User and mount namespace probe passed"
     else echo "Cannot create a root-mapped user and mount namespace here"; bad=1; fi
     if [[ -c /dev/fuse ]] && (exec 3<>/dev/fuse); then echo "Opened /dev/fuse"
@@ -11,7 +18,7 @@ runtime_checks() {
     if ! grep -qw overlay /proc/filesystems && ! command -v fuse-overlayfs; then
         echo "NOTICE No visible overlay driver. Missing bind destinations may fail."
     fi
-    if [[ ${OVERLAY_MODE:-auto} == driver ]] && ! command -v fuse-overlayfs; then
+    if [[ ${runtime_role:-user} == user && ${OVERLAY_MODE:-auto} == driver ]] && ! command -v fuse-overlayfs; then
         echo "Load fuse-overlayfs to use OVERLAY_MODE=driver"; bad=1
     fi
     (( bad == 0 )) || die "Runtime prerequisites missing on $(hostname). Check site policy and modules."
@@ -37,12 +44,8 @@ copy_binary() {
     done < <(awk '$2=="=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' <<<"$deps")
 }
 
-make_image() {
-    verify_install
-    [[ -z ${SIF:-} && ! -e $IMAGE ]] || die "This stage only creates a new image. Skip it for an existing SIF."
-    command -v mksquashfs || die "Load squashfs-tools to create the proof image."
-    local dir cmd
-    dir=$(mktemp -d "$WORK/rootfs.XXXXXXXX")
+populate_rootfs() {
+    local dir=$1 cmd
     # Image contents must be traversable after SquashFS maps their owners.
     # WORK remains private, including the new image and its source tree.
     umask 022
@@ -51,12 +54,21 @@ make_image() {
     for cmd in /bin/sh /usr/bin/id /usr/bin/readlink /usr/bin/cat; do
         copy_binary "$cmd" "$dir"
     done
-    if [[ ${1:-} == python ]]; then pack_python "$dir"; fi
+    if [[ ${2:-} == python ]]; then pack_python "$dir"; fi
     chmod 1777 "$dir/tmp" "$dir/var/tmp"
     printf 'root:x:0:0:root:/root:/bin/sh\n' > "$dir/etc/passwd"
     printf 'root:x:0:\n' > "$dir/etc/group"
     printf 'hosts: files dns\n' > "$dir/etc/nsswitch.conf"
     echo 'apptainer-rootless-check' > "$dir/proof-image"
+}
+
+make_image() {
+    verify_install
+    [[ -z ${SIF:-} && ! -e $IMAGE ]] || die "This stage only creates a new image. Skip it for an existing SIF."
+    command -v mksquashfs || die "Load squashfs-tools to create the proof image."
+    local dir
+    dir=$(mktemp -d "$WORK/rootfs.XXXXXXXX")
+    (populate_rootfs "$dir" "${1:-}")
     "$APP" build --disable-cache --notest --mksquashfs-args='-processors 1 -comp gzip' "$IMAGE" "$dir"
     "$APP" sif list "$IMAGE"
     sha256sum "$IMAGE" | tee "$IMAGE_MANIFEST"
@@ -70,20 +82,16 @@ verify_image() {
     else
         [[ ${SIF_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || die "Set SIF_SHA256 to the trusted image digest."
         verify "$IMAGE" "$SIF_SHA256"
-        "$APP" sif list "$IMAGE"
+        # A standalone preflight has no Apptainer binary yet.
+        if [[ ${stage_name:-} != preflight ]]; then "$APP" sif list "$IMAGE"; fi
     fi
 }
 
-# This runs on the actual host for each rank. Leave scheduler and PMI variables
-# intact for MPI, but isolate the standalone smoke test from inherited variables.
-container_test() {
-    local action=$1 nodes=${2:-0} scratch mark kind=built
-    if [[ -n ${SIF:-} ]]; then kind=external; fi
-    local -a cli=("$APP") opts=(--userns --no-home --no-mount cwd --pwd /)
-    verify_install
-    runtime_checks
-    verify_image
-    scratch=$(mktemp -d "$WORK/bind.XXXXXXXX")
+# The calling probe owns the cli array. Never change the site's configuration.
+configure_exec() {
+    local scratch=$1
+    cli=("$APP")
+    if [[ ${runtime_role:-user} == system ]]; then echo "overlay_mode=site"; return; fi
     printf 'overlay_mode=%s\n' "${OVERLAY_MODE:-auto}"
     case ${OVERLAY_MODE:-auto} in
         auto) ;;
@@ -95,6 +103,20 @@ container_test() {
             cli+=(--config "$scratch/driver.conf") ;;
         *) die "Use OVERLAY_MODE=auto or driver." ;;
     esac
+}
+
+# This runs on the actual host for each rank. Leave scheduler and PMI variables
+# intact for MPI, but isolate the standalone smoke test from inherited variables.
+container_test() {
+    local action=$1 nodes=${2:-0} scratch mark kind=built
+    if [[ -n ${SIF:-} ]]; then kind=external; fi
+    local -a cli=("$APP") opts=(--userns --no-home --no-mount cwd --pwd /)
+    printf 'runtime=%s executable=%s\n' "$runtime_role" "$APP"
+    if [[ $runtime_role == user ]]; then verify_install; fi
+    runtime_checks
+    verify_image
+    scratch=$(mktemp -d "$WORK/bind.XXXXXXXX")
+    configure_exec "$scratch"
     mark=${scratch##*/}
     echo "$mark" > "$scratch/input"
     opts+=(--bind "$scratch:/proof:rw")

@@ -41,15 +41,23 @@ mock_result() {
     echo 'Writable bind round trip passed'
 }
 srun() {
-    [[ $* == "--kill-on-bad-exit=1 -N 2 -n 2 --ntasks-per-node=1 --mpi=pmix $ROOT/check rank 2" ]] || return 2
-    mock_result 2
+    case "$*" in
+        "--kill-on-bad-exit=1 -N 2 -n 2 --ntasks-per-node=1 --mpi=pmix $ROOT/check rank 2") mock_result 2 ;;
+        "--kill-on-bad-exit=1 -N 1 -n 2 --ntasks-per-node=2 $ROOT/check rank 1 system") mock_result 1 ;;
+        *) return 2 ;;
+    esac
 }
 mpiexec() {
-    [[ $* == "-n 2 $ROOT/check rank 1" ]] || return 2
-    mock_result 1
+    case "$*" in
+        "-n 2 $ROOT/check rank 1") mock_result 1 ;;
+        "-n 2 $ROOT/check rank 2 system") mock_result 2 ;;
+        *) return 2 ;;
+    esac
 }
 SLURM_JOB_ID=12 SRUN_MPI=pmix mpi_run 2 >/dev/null
 PBS_JOBID=34 mpi_run 1 >/dev/null
+SLURM_JOB_ID=12 runtime_role=system mpi_run 1 >/dev/null
+PBS_JOBID=34 runtime_role=system mpi_run 2 >/dev/null
 if (MPI_LAUNCHER=true mpi_run 1) >/dev/null 2>&1; then die "Empty launch accepted"; fi
 mkdir "$WORK/logs"
 printf 'stage=smoke\nPASS smoke\n' > "$WORK/logs/1"

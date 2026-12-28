@@ -1,98 +1,86 @@
-# Non-setuid Apptainer on an HPC cluster
+# Can a regular user run the site's Apptainer workloads?
 
-**Can a regular user build Apptainer and run an MPI workload across compute nodes?** This kit tests that claim on Linux with an existing, site-approved namespace and FUSE configuration. It never invokes sudo or alters system settings. A system Apptainer installation is optional.
-
-The kit pins [Apptainer 1.6.1](https://github.com/apptainer/apptainer/releases/tag/v1.6.1), installs it under a private prefix, and uses that exact path for every test. It records the Linux host FIPS flag, the Go cryptographic module, binary checksums, user and mount namespaces, package installation, and MPI communication. **A green run is evidence for the tested configuration. Formal FIPS compliance requires a separate review.**
-
-See [lab results](LAB.md) for the completed Linux rehearsal and [site notes](SITE.md) for prerequisites, trust stores, and troubleshooting.
-
-## 1. Stage the kit
-
-If you have the offline tarball, extract it into an empty directory on shared storage, enter `apptainer-rootless-check` and skip the downloads. Otherwise, on a connected machine run
+Use **the same SIF, account, host and workload** with both the system installation and a user-owned [Apptainer 1.6.1](https://github.com/apptainer/apptainer/releases/tag/v1.6.1) build. Start with three commands on an approved Linux build host. Each comparison writes a short Markdown report with two columns of results and the supporting logs.
 
 ```bash
-git clone git@github.com:ray12514/apptainer-rootless-check.git
-cd apptainer-rootless-check
-./check fetch --go --python
-```
-
-Transfer the kit **including `dist/`** using the approved site transfer process. The Git repo excludes downloaded files. `--go` adds Go 1.26.12 for Linux x86_64. Omit it for another architecture or a required site Go module. `--python` adds two pure Python wheels. Hashes are pinned in [scripts/release.sh](scripts/release.sh). Staging needs Bash, curl and sha256sum or shasum.
-
-## 2. Choose site settings
-
-Work from the kit root in Bash. Keep the same absolute kit and work paths on every node. Start a new private `WORK` for each system or build. The default is `work/` under the kit. Use executable storage with several GiB free. Keep temporary files on local scratch where possible.
-
-```bash
-cp site.example.sh site.local.sh
-# Edit site.local.sh once for the site's modules, paths and MPI settings.
-source ./site.local.sh
-./check host
-```
-
-- Select a site-approved Go 1.26.10 or newer. If the staged Go distribution is acceptable, set `export USE_STAGED_GO=1` in `site.local.sh`.
-- Set `export RUN_PYTHON=1` there for optional offline Python in the build and one-node jobs. For centrally managed DoD trust, leave `CA_BUNDLE` unset to use the detected host PEM bundle. A separate approved bundle can be selected with `export CA_BUNDLE=/path/to/combined-ca.pem`.
-- The default `REQUIRE_HOST_FIPS=1` stops if the host flag is missing or off. Use `REQUIRE_HOST_FIPS=0` only for an explicitly labeled non-qualifying lab run. Both paths keep the same Go module and FIPS-on build settings.
-- `./check host` checks the current host without compiling. It identifies any Apptainer on PATH, tries a real user and mount namespace, opens `/dev/fuse`, and checks for a SquashFUSE helper. A successful SIF run is the decisive runtime test.
-
-## 3. Build once, then test the login node
-
-Where compilation is allowed, run
-
-```bash
-./check preflight
+./check verify
 ./check build
-./check image
-./check smoke
+./check test
 ```
 
-Preflight compiles small C and Go probes. The build rechecks the toolchain, verifies the source digest, runs `./mconfig --without-suid`, builds from vendored sources and audits both installed binaries. The image step converts a small local filesystem into a SquashFS SIF without a registry or a definition-file build. Smoke verifies that the original numeric UID is preserved, both namespaces change and a writable bind returns a unique challenge.
+**Why this can work.** The compiler only needs write access to the user's own directories. At execution time Linux user namespaces let Apptainer assemble a private mount view without granting host root privileges. SquashFUSE can expose the filesystem in the SIF. The program still runs under the user's host UID. The site controls whether namespaces, FUSE, user binds and execution from shared storage are allowed. See the [upstream namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html).
 
-If the site restricts compilation to compute nodes, submit **one** build job from the kit root instead. Use `sbatch jobs/build.slurm` or `qsub jobs/build.pbs`. The batch script sources `site.local.sh` and runs through smoke. After it finishes, run `./check smoke` on the login node if permitted. If the build host cannot run containers, `./check build` can run separately from the runtime checks. Record any prohibited or skipped stage as untested.
+## Prepare once
 
-For an approved existing SIF, set `SIF` and `SIF_SHA256` in `site.local.sh` and skip image creation. See [image requirements](SITE.md#images-and-filesystems).
+1. Extract the offline kit on shared executable storage, or clone this repository on a connected machine and run `./check fetch --go --python --squashfuse`. Transfer the directory **including `dist/`** via the approved site process. The staged Go 1.26.12 is for Linux x86_64. Omit `--go` if using site Go. The other flags stage the optional offline Python wheels and SquashFUSE source.
+2. Load the site Apptainer and build modules. Copy `site.example.sh` to `site.local.sh` and edit the module lines and paths for the cluster. Run `source ./site.local.sh` in Bash before manual commands. Batch jobs source this file themselves.
+3. The system reference defaults to `apptainer` on PATH. If necessary, set `SYSTEM_APPTAINER` to the absolute site binary. Keep the same module and path across nodes. Use a fresh private `WORK` per build, defaulting to `work/` under the kit. Keep the kit and `WORK` at the same absolute paths across nodes.
+4. Use an approved Go 1.26.10+ toolchain. Set `export USE_STAGED_GO=1` to select the staged Go. Default `REQUIRE_HOST_FIPS=1` stops if the host flag is missing or off. For a clearly labeled lab only, `REQUIRE_HOST_FIPS=0` leaves the Go module and FIPS-on build checks in place. A successful test is evidence for the tested configuration. Formal compliance requires separate review.
+5. Start with the site SquashFUSE module if available. If the helper is missing, run `./check squashfuse` on an approved build host before verification. This optional step [builds the helper privately](SITE.md#private-squashfuse-helper). You can also run it after an overlay failure and repeat `./check test` without rebuilding Apptainer.
 
-## 4. Exercise Python and the site CA bundle
+[Site requirements and troubleshooting](SITE.md) cover RHEL/SUSE prerequisites, CA bundles, filesystem constraints and MPI settings. [Lab results](LAB.md) describe what has already run.
 
-```bash
-./check python-image    # once, unless the batch job already built it
-./check python          # offline install and import
-./check python-online   # optional, only with permitted HTTPS egress
-```
+## Verify, build, test
 
-The Python image uses local CPython 3.10+ and its standard library. You can also use a trusted Python SIF and skip `python-image`. The test mounts the selected CA file read-only, checks the trust store, and installs a hash-pinned `idna` wheel with pip into a new user-owned directory. It imports the installed package and checks an internationalized domain conversion. The output shows where the packages persist. Only `python-online` makes an HTTPS request, to the pinned wheel on `files.pythonhosted.org`. Each batch job stays offline.
-
-## 5. Verify two ranks on one node, then on two nodes
-
-Load the site MPI environment used by the jobs and compile the small [MPI application](src/mpi.c) once where compiling is permitted.
-
-```bash
-source ./site.local.sh
-./check mpi-build
-```
-
-Submit the one-node job first. Wait for a pass before submitting the two-node job. Add your site's account, queue or partition flags as usual.
-
-| Scheduler | One compute node, two ranks | Two compute nodes, one rank each |
-| --- | --- | --- |
-| Slurm | `sbatch jobs/one.slurm` | `sbatch jobs/two.slurm` |
-| PBS Pro / OpenPBS | `qsub jobs/one.pbs` | `qsub jobs/two.pbs` |
-
-Inside a suitable interactive allocation, the equivalents are `./check mpi 1` and `./check mpi 2`. The host launcher runs a fresh Apptainer process for each rank. Every rank checks the binaries, image, user identity, namespaces and writable bind. The MPI program requires one two-rank world, a correct peer exchange, a collective sum of 3, and exactly the requested number of distinct short hostnames. Two independent singleton launches or two ranks placed on one host cannot satisfy the two-node check.
-
-## 6. Show the evidence
-
-```bash
-./check report
-```
-
-The report summarizes every attempted stage, including failures and incomplete logs. Compare timestamps, scheduler job IDs, hostnames and SHA-256 values in `$WORK/logs/`. On a qualifying site run, look for the following evidence together.
-
-| Claim | Evidence |
+| Step | What it establishes |
 | --- | --- |
-| User-owned install | Nonzero UID, correct prefix and owner, `APPTAINER_SUID_INSTALL=0`, no set-ID files or starter-suid. Check the getcap result. |
-| Go configuration | Host flag 1, `go_fips_enabled=true`, `GOFIPS140=v1.0.0…` and `DefaultGODEBUG=fips140=on` in both binaries. |
-| Login and compute execution | Separate host and job records, changed user/mount namespaces, same nonzero UID, successful bind round trips. |
-| Python | Actual imported path and version, CA bundle digest, and a verified HTTPS line if that test ran. |
-| MPI | `MPI_RESULT=PASS expected_nodes=2 actual_nodes=2`, both assigned compute names, rank exchange and `sum=3`. Confirm placement against scheduler accounting. |
+| `./check verify` | Checks the system executable, real user and mount namespace creation, access to FUSE, image tools, source hashes, C headers, and a compiled Go FIPS probe. Validates configured image hashes, workload paths and optional Python inputs. Records the system path, digest and build configuration. |
+| `./check build` | Builds from vendored sources with `--without-suid` under `$WORK/install`. Checks ownership, set-ID bits, absence of starter-suid, file capabilities if getcap is available, and Go metadata on the CLI and starter. |
+| `./check test` | Creates a small local SIF if needed. Compares both installations with the same image and settings, saves separate logs, and explains the result. Reuse this command on the login host after a batch build where permitted. |
+| `./check report` | Lists all attempted stages, failures, incomplete runs and the paths to comparison summaries. |
 
-Logs may contain hostnames, job IDs and installation paths. Review them before sharing. The kit keeps site settings, images, downloads and default work directories out of Git.
+If the login host restricts compilation, use `./check host` there first. Submit the build job below from the kit root. It runs the three steps together. After it passes, run only `./check test` on the login host if permitted. A test on the generated fixture includes a small local SIF rebuild. To avoid any build on a restricted login host, use an existing approved SIF as described below. Keep skipped hosts marked untested.
+
+To show that the account can **build a container**, leave `SIF` unset on the build host. Both installations convert the same small directory into separate SIFs and run the results. A second check rebuilds the same existing SIF with each runtime. These tests cover local image assembly without root. Installing arbitrary OS packages from a definition file can require additional host support.
+
+## Use the containers you actually run
+
+**One primary image.** Set `SIF` to the approved image's absolute path and `SIF_SHA256` to its trusted lower-case digest. Use the same settings during verification and testing. This skips generation and rebuilding of the fixture. The primary image must support `/bin/sh`, `id`, `cat` and `readlink`. For MPI, provide compatible libraries or site binds. The small built-in fixture works without a registry.
+
+**Several images or application-specific checks.** Keep the built-in fixture for the standard checks and add `SITE_CASES`. Copy `site-cases.example` to `site-cases.local`, set `export SITE_CASES=/absolute/path/to/site-cases.local` and put one case per line in that file.
+
+```text
+label|sha256|absolute SIF path|optional absolute script path|optional mode
+```
+
+Use a unique label with letters, digits, hyphens or underscores. Omit trailing optional fields. Use only trusted images and scripts. Each case runs a namespace and writable-bind test with both installations. An optional shell script runs inside both containers with `/bin/sh -e`. It must exit nonzero on a wrong result. For example, a Python workload can actually test the calculation that matters.
+
+```sh
+python3 - <<'PY'
+import numpy as np
+if np.dot([2, 3], [4, 5]) != 23:
+    raise SystemExit("Unexpected result")
+PY
+```
+
+The optional fifth field accepts `nv`, `rocm` or `contain` for the application script. Use accelerator cases only on allocated GPU nodes and assert real device access in the script. Set `SITE_CASES` only in the relevant jobs if your login node lacks those devices. A matching result means both assertions passed. Each runtime has its own log with stdout and stderr.
+
+## Compare compute nodes
+
+Submit from the kit root. Add your site's project, partition or queue flags. Wait for the one-node result before requesting two nodes.
+
+| Scheduler | Build once if required | One node, two ranks | Two nodes, one rank each |
+| --- | --- | --- | --- |
+| Slurm | `sbatch jobs/build.slurm` | `sbatch jobs/one.slurm` | `sbatch jobs/two.slurm` |
+| PBS Pro / OpenPBS | `qsub jobs/build.pbs` | `qsub jobs/one.pbs` | `qsub jobs/two.pbs` |
+
+The one- and two-node jobs run `./check test 1` or `./check test 2`. These commands also work in matching interactive allocations. Load the same MPI environment in each. Run `./check mpi-build` ahead of time if compute nodes lack the compiler. Otherwise the first compute test builds the program once.
+
+The host launcher runs the same [MPI program](src/mpi.c) with the system runtime and the user build in successive job steps. Each rank verifies the image, identity, namespace and bind. Two connected ranks must exchange values and reduce to 3. The test checks distinct hostnames against the requested count. Compare the names in the MPI logs with scheduler accounting. Ordinary shell checks run on the batch host. Each MPI rank tests its own compute host.
+
+## Python and the system or DoD trust bundle
+
+Set `export RUN_PYTHON=1` to include a paired offline installation and import. The default fixture uses local CPython 3.10+ and its standard library. A primary site SIF must supply Python if you enable this option. The kit uses the host PEM bundle or a site-approved combined file selected by `CA_BUNDLE`. It binds that file read-only and keeps certificate verification on.
+
+Where HTTPS is allowed, `./check python-online` separately exercises a verified download from `files.pythonhosted.org` using the user installation. It needs the Python image from a preceding Python test or `./check python-image`. No batch job needs external package access. See [certificate details](SITE.md#system-or-dod-ca-certificates).
+
+## Read the proof
+
+Look for `Comparison summary` in the output. Each run has its own `$WORK/comparisons/…/summary.md`. It identifies the binaries, UID, host, job and SIF digest. Review these results together.
+
+- **MATCH** means both installations passed that row. **GAP** means only the system passed. A failed reference or two failures remain unresolved. Any failed workload returns a nonzero exit.
+- `system-only.txt` and `user-only.txt` compare documented commands and long options. `*.helpers`, `system-helpers-only.txt`, `*.policy` and `*.buildcfg` show installed helpers, selected configuration and compiled settings. These are inventory differences for review. They are separate from workload pass/fail. A user build with missing helpers cannot be claimed to have full feature parity without further testing.
+- `userns-rw-bind.user.log` shows host and container namespace IDs, the unchanged UID, root filesystem type, hashes, and writable bind. For two nodes, inspect `mpi-2.system.log` and `mpi-2.user.log` for two distinct hosts and `sum=3`.
+- Results apply only to the tested rows. Signing, encryption, GPU libraries, special filesystems and privileged features need appropriate additional cases. Review logs for hostnames, job IDs and site paths before sharing.
+
+For a standalone test without an installed reference, use `./check preflight`, `./check build`, `./check image` and `./check smoke`. Setting `COMPARE_SYSTEM=0` selects the standalone scheduler jobs. This path supplies no side-by-side evidence.
