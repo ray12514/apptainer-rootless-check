@@ -25,6 +25,11 @@ expect_failure ./check fetch --bad
 printf '%s\n' "https://github.com/apptainer/apptainer/releases/download/v$VERSION/$ARCHIVE" \
     "https://github.com/seccomp/libseccomp/releases/download/v$SECCOMP_VERSION/$SECCOMP_ARCHIVE" > "$WORK/expected"
 cmp "$WORK/expected" "$WORK/without-gperf"
+if [[ -r $ROOT/dist/$SECCOMP_ARCHIVE ]]; then
+    verify "$ROOT/dist/$SECCOMP_ARCHIVE" "$SECCOMP_SHA"
+    tar -xOzf "$ROOT/dist/$SECCOMP_ARCHIVE" "libseccomp-$SECCOMP_VERSION/src/syscalls.perf.c" > "$WORK/table.c"
+    verify "$WORK/table.c" "$SECCOMP_TABLE_SHA"
+fi
 (
     pkg-config() { return 1; }
     if (probe_seccomp) > "$WORK/diagnostic" 2>&1; then die "Missing libseccomp accepted"; fi

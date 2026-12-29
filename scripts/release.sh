@@ -10,6 +10,8 @@ SQUASH_SHA=d7c324bd320c4e36de72b2b9db1d5c04c7c04ec57b03c29c7a4870e1ec58a018
 SECCOMP_VERSION=2.6.2
 SECCOMP_ARCHIVE=libseccomp-$SECCOMP_VERSION.tar.gz
 SECCOMP_SHA=6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42
+# Used before and after compilation by build_seccomp in scripts/build.sh.
+# shellcheck disable=SC2034
 SECCOMP_TABLE_SHA=da6bbc583a1867fa101486a020c370bbe77397cae70c2ec738e3f5f52ae00f9e
 PIP_WHEEL=pip-26.3.1-py3-none-any.whl
 PIP_SHA=5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb

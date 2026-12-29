@@ -242,6 +242,8 @@ SQUASH_SHA=d7c324bd320c4e36de72b2b9db1d5c04c7c04ec57b03c29c7a4870e1ec58a018
 SECCOMP_VERSION=2.6.2
 SECCOMP_ARCHIVE=libseccomp-$SECCOMP_VERSION.tar.gz
 SECCOMP_SHA=6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42
+# Used before and after compilation by build_seccomp in scripts/build.sh.
+# shellcheck disable=SC2034
 SECCOMP_TABLE_SHA=da6bbc583a1867fa101486a020c370bbe77397cae70c2ec738e3f5f52ae00f9e
 PIP_WHEEL=pip-26.3.1-py3-none-any.whl
 PIP_SHA=5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb
@@ -1398,7 +1400,7 @@ sha256sum -c <<'END_HASHES'
 34b95cb5c702b429c016e0e622edda22ac037dc164ebdea04aa3c2285fe6d43e  check
 ef2e15986c3b3a41685ac48fd42e89d472bca5c5d3edfbf01bc6e17d0176b16d  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
-dd8f6bb6ac1e934c506b5d755edad278c10b7e917b25af4a6ede831d60eb74a8  scripts/release.sh
+b0fe86028c8a92a5969fb2776bd5f1504b57edf7f0cd81fdee782d1cf2f07be8  scripts/release.sh
 795a317ed1ea2d7c6a11578773040b321144a936d1d7746c2ee267b5d2660dde  scripts/build.sh
 97fba7c51224f7e56d79b0e336eab3d392698175ed2dea97f0ab92514e95cf54  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
