@@ -237,6 +237,11 @@ PBS_JOBID=34 mpi_run 1 >/dev/null
 SLURM_JOB_ID=12 runtime_role=system mpi_run 1 >/dev/null
 PBS_JOBID=34 runtime_role=system mpi_run 2 >/dev/null
 if (MPI_LAUNCHER=true mpi_run 1) >/dev/null 2>&1; then die "Empty launch accepted"; fi
+if (AP_MPI_TIMING=1 PBS_JOBID=34 mpi_run 1) >/dev/null 2>&1; then die "Missing timings accepted"; fi
+echo 'MPI_TIMING=PASS latency_us=5 throughput_mib_s=100' > "$WORK/timing"
+mpi_timing_check "$WORK/timing"
+echo 'MPI_TIMING=PASS latency_us=5 throughput_mib_s=100' >> "$WORK/timing"
+if (mpi_timing_check "$WORK/timing") >/dev/null 2>&1; then die "Duplicate timings accepted"; fi
 mkdir "$WORK/logs"
 printf 'stage=smoke\nPASS smoke\n' > "$WORK/logs/1"
 printf 'stage=mpi-2\nPASS rank-2\nmore output\n' > "$WORK/logs/2"

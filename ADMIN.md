@@ -4,6 +4,12 @@ A system installation is optional for the user build. The fleet decision is whet
 
 ## Start with the distribution package
 
+Start with [the host assessment](ASSESS.md) and [the native RPM inventory](PACKAGES.md). Run the following as a normal user in the kit checkout, preserving the local site settings. Record the binary selected by the site's environment even when no RPM owns it. The locally visible edition can differ from [upstream releases](https://github.com/apptainer/apptainer/releases).
+
+```bash
+source ./site.local.sh && export WORKDIR && ./check packages
+```
+
 Use the site's approved repositories on a disposable or designated test host. Record the offered version, vendor, dependencies, signatures and transaction plan. Check for an existing Singularity installation, setuid subpackages and site-specific config before accepting changes. The main RPM and the optional privileged component are separate upstream. See [Apptainer installation](https://apptainer.org/docs/admin/main/installation.html) and [upstream packaging instructions](https://github.com/apptainer/apptainer/blob/v1.6.1/INSTALL.md).
 
 **Admin only, Enterprise Linux with an approved repository such as an EPEL mirror.** Review the proposed transaction before confirming. Do not add an unapproved repository to production.
@@ -38,23 +44,53 @@ Review any RPM verification differences, including deliberate site configuration
 
 Use this when the approved repositories do not supply a suitable version or build. [The evaluation spec](scripts/apptainer-site.spec) builds Apptainer 1.6.1 from the verified release, installs under `/opt/apptainer-site/1.6.1`, and places config and state under `/etc/opt/apptainer-site` and `/var/opt/apptainer-site`. It uses `--without-suid` and produces one binary package and a source RPM. It leaves `/usr/bin/apptainer` and the system configuration alone. The package does not bundle the upstream helper collection. Check the target distribution's packages for SquashFUSE, SquashFS tools, FUSE overlay, optional helpers and associated policies.
 
-**Build account, no sudo.** Use a clean matching RPM build environment. Install build prerequisites through normal provisioning, including `rpm-build`, `rpm2cpio`, `cpio`, C compiler, GNU make, Git, binutils, Linux headers, pkg-config, libseccomp development RPM and a site-approved Go 1.26.10+ with cgo. Build separately for each OS family, architecture and crypto configuration. This recipe has been exercised on AlmaLinux 9 x86_64. For SUSE review package names, license metadata, paths, compiler and packaging macros before use.
+**Build account, no sudo.** Use a clean matching RPM build environment. Provision `rpm-build`, `rpm2cpio`, `cpio`, GCC, GNU make, Git, binutils, Linux headers, pkg-config, libseccomp development RPM and a site-approved Go 1.26.10+ with cgo. Build separately for each OS family, architecture and crypto configuration. [Lab results](LAB.md#enterprise-linux-and-suse-package-builds) describe tests on Red Hat UBI 9 and SLES 15 SP7 base images. On SUSE the spec uses `squashfs` when the distribution defines `suse_version`. EL uses `squashfs-tools`. Both require `squashfuse`. Verify that the target repositories provide the runnable helpers.
+
+Use a fresh private `WORK` on the build host. Stage sources on the connected node with `./check fetch` if necessary. The build assessment runs the same source probes as `can-build`. Continue only after reviewing the `source-build` and `rpm-build` rows. Where compute nodes are approved as builders, use `./submit slurm assess-build` or `./submit pbs assess-build` for the survey.
+
+```bash
+source ./site.local.sh && export WORKDIR && ./check assess build
+```
 
 ```bash
 source ./site.local.sh &&
 export WORKDIR &&
-./check fetch &&
 ./check can-build &&
 ./check rpm
 ```
 
 Use the wrapper for the provider checks. A private libseccomp archive does not satisfy RPM BuildRequires. The wrapper uses a new directory under `WORK`, verifies sources, runs the Go probe, builds the source and binary RPMs, checks the binary payload for set-ID modes, capabilities and a privileged starter, examines package scripts, extracts the CLI and starter, inspects their Go metadata and checks the CLI version and non-setuid build setting. Review `files.txt`, `requires.txt`, `scripts.txt` and `packages.sha256` at the printed `rpm_workspace` path. Retain the spec, build log, exact toolchain, package versions and hashes with the approval record.
 
-**Admin handoff.** The candidate is unsigned. Review it, sign it using the site process and publish to a controlled test repository only after authorization. Recompute hashes after signing. Install the approved candidate on a test host using the normal package manager, with signature checks enabled. For example, on EL use the following once the site repository offers it.
+## Check local dependencies before installation
+
+With one audited site RPM in `WORK`, run this as the regular account on the target host. It checks the recorded digest, RPM metadata, native architecture and a local `rpm -U --test` transaction. It never downloads dependencies or installs anything.
+
+```bash
+source ./site.local.sh && ./check rpm-plan
+```
+
+For multiple builds or an approved distribution RPM downloaded separately, supply the absolute file path and SHA-256 from a trusted record.
+
+```bash
+./check rpm-plan /absolute/path/to/package.rpm replace_with_trusted_lowercase_sha256
+```
+
+A missing dependency means it is absent from the local RPM database. The package manager may be able to resolve it from approved repositories. Ask the administrator to check repository availability, policy restrictions and signature trust. Keep the plan separate from the actual installation. Never force the transaction or skip dependencies.
+
+## Admin handoff
+
+The candidate is unsigned. Review it, sign it using the site process and publish to a controlled test repository only after authorization. Recompute hashes after signing. Install the approved candidate on a test host using the normal package manager, with signature checks enabled. On EL use the following once the site repository offers it.
 
 ```bash
 dnf info apptainer-site
 dnf install apptainer-site
+```
+
+On SUSE use the corresponding approved repository.
+
+```bash
+zypper info apptainer-site
+zypper install apptainer-site
 ```
 
 **Back to an ordinary user.** Select the exact new binary and repeat on login and compute with the same SIF.

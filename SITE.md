@@ -2,13 +2,13 @@
 
 ## Platform requirements
 
-The [upstream source installation guide](https://github.com/apptainer/apptainer/blob/v1.6.1/INSTALL.md) lists packages for RHEL derivatives and SLE/openSUSE. Ask for existing modules or preinstalled prerequisites where necessary. The kit does not run a package manager on the host.
+The [upstream source installation guide](https://github.com/apptainer/apptainer/blob/v1.6.1/INSTALL.md) lists packages for RHEL derivatives and SLE/openSUSE. Ask for existing modules or preinstalled prerequisites where necessary. The kit never installs system packages. [Package inventory](PACKAGES.md) and [the RPM dry run](ADMIN.md#check-local-dependencies-before-installation) query host package tools.
 
 | Stage | Requirements and boundaries |
 | --- | --- |
 | Build | Linux, Bash, GNU make and utilities, GCC, binutils, kernel headers, pkg-config, libseccomp headers and library, native Go with cgo. Look for `libseccomp-devel` on RHEL and SLE. The selected build requires seccomp support. |
 | Runtime | User and mount namespaces available to the account, `unshare` from util-linux, accessible `/dev/fuse`, `squashfuse_ll` or `squashfuse` and its runtime libraries. A working overlay implementation helps with bind destinations. |
-| Image | `mksquashfs` from squashfs-tools, `ldd` and local shell utilities. The optional Python image needs a trusted, dynamically linked CPython 3.10+ installation. |
+| Image | `mksquashfs` from `squashfs-tools` on EL or `squashfs` on SLES 15 SP7, `ldd` and local shell utilities. The optional Python image needs a trusted, dynamically linked CPython 3.10+ installation. |
 | MPI | Matching site compiler wrapper, launcher, process manager, MPI libraries and fabric components. Site permission for application and library binds. |
 
 The [namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html) distinguishes ordinary non-setuid execution from full fakeroot with subordinate UID/GID maps. This demo uses no `--fakeroot`, subordinate ID allocation or setuid Apptainer helper. The administrator still controls kernel policy, filesystems, security profiles and permitted workloads. The kit makes no claims about privileged networking, GPU access, encrypted images, arbitrary package-manager builds, or all possible containers.

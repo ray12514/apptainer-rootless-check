@@ -15,7 +15,11 @@ BuildRequires: gcc
 BuildRequires: make
 BuildRequires: libseccomp-devel
 BuildRequires: pkgconfig
+%if 0%{?suse_version}
+Requires: squashfs
+%else
 Requires: squashfs-tools
+%endif
 Requires: squashfuse
 
 %description

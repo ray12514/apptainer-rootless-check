@@ -12,7 +12,7 @@ set -euo pipefail
 umask 077
 mkdir apptainer-rootless-check
 cd apptainer-rootless-check
-mkdir scripts src jobs dist
+mkdir scripts src jobs dist examples
 cat > '.gitignore' <<'END_FILE'
 /dist/
 /work/
@@ -60,6 +60,9 @@ case ${1:-help} in
 ./check fips           Check the host and run just the Go FIPS probe
 ./check verify         Verify host, build prerequisites and reference Apptainer
 ./check can-build      Check source build tools and FIPS without a runtime or reference
+./check assess [login|build|compute]   Inspect readiness and show individual blockers
+./check packages [--refresh]           Compare installed and visible repository RPMs
+./check research 1|2   Run a two-rank LAMMPS test in an allocation
 ./check hello          Run a small cow greeting inside the user build's existing SIF
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
@@ -80,6 +83,7 @@ case ${1:-help} in
 ./check status         Latest results and a private site summary for the selected SIF
 ./check report         Full history, including earlier attempts and old images
 ./check rpm            Build and inspect a non-setuid evaluation RPM, no installation
+./check rpm-plan [PATH SHA256]   Check local RPM dependencies without installing
 ./check rpm-test       Verify a system RPM and exercise it as an ordinary user
 ./check stage-images   Download Rocky 9, AlmaLinux 9 and Ubuntu 24.04 inputs
 ./check matrix         Build and cross-run the staged inputs offline
@@ -89,6 +93,11 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
+    assess) [[ $# -le 2 && ${2:-auto} =~ ^(auto|login|build|compute)$ ]] || die "Usage: ./check assess [login|build|compute]" ;;
+    packages) [[ $# == 1 || ( $# == 2 && $2 == --refresh ) ]] || die "Usage: ./check packages [--refresh]" ;;
+    rpm-plan) [[ $# == 1 || $# == 3 ]] || die "Usage: ./check rpm-plan [absolute-path trusted-sha256]" ;;
+    research) [[ $# == 2 && $2 =~ ^[12]$ ]] || die "Usage: ./check research 1|2" ;;
+    research-rank) [[ $# == 6 && $2 =~ ^[12]$ && $3 =~ ^(system|user)$ ]] || die "Expected a research launcher command." ;;
     login|hello|fips|version|storage|linkage|status|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
     build) [[ $# == 1 || ( $# == 2 && $2 == --recover ) ]] || die "Usage: ./check build [--recover]" ;;
     seccomp|squashfuse|verify|test|host|preflight|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
@@ -150,6 +159,9 @@ source "$ROOT/scripts/compare.sh"
 source "$ROOT/scripts/rpm.sh"
 source "$ROOT/scripts/installed.sh"
 source "$ROOT/scripts/workloads.sh"
+source "$ROOT/scripts/assess.sh"
+source "$ROOT/scripts/packages.sh"
+source "$ROOT/scripts/research.sh"
 runtime_role=user
 
 if [[ $1 == status ]]; then
@@ -162,11 +174,16 @@ if [[ $1 == status ]]; then
 fi
 
 main() {
-    printf 'stage=%s host=%s uid=%s utc=%s\n' "$stage_name" "$(hostname)" "$UID" "$(date -u +%FT%TZ)"
+    printf 'stage=%s host=%s uid=%s utc=%s\n' "$stage_name" "$(uname -n)" "$UID" "$(date -u +%FT%TZ)"
     printf 'slurm_job=%s pbs_job=%s\n' "${SLURM_JOB_ID:-none}" "${PBS_JOBID:-none}"
     uname -srmo
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
+    case $1 in
+        assess) assess_host "$assessment_role"; return ;;
+        packages) package_inventory "${2:-}"; return ;;
+        rpm-plan) rpm_plan "${2:-}" "${3:-}"; return ;;
+    esac
     case $1 in
         host|verify|image|python-image|login|test|rank|storage) storage_info ;;
     esac
@@ -216,6 +233,8 @@ print(sys.version, ssl.OPENSSL_VERSION)'
         version) audit_install ;;
         rpm) build_rpm ;;
         rpm-test) installed_test ;;
+        research) research_run "$2" ;;
+        research-rank) shift; research_rank "$@" ;;
         stage-images) stage_images ;;
         matrix|python-build|feature) extra_workloads "$1" ;;
         can-build)
@@ -235,15 +254,25 @@ print(sys.version, ssl.OPENSSL_VERSION)'
                 APP=$SYSTEM_BIN
             fi
             container_test mpi "$2" "$4" ;;
-        mpi) mpi_run "${2:-}" ;;
+        mpi)
+            if [[ ${AP_MPI_TIMING:-0} == 1 ]]; then mpi_native "$2"; fi
+            mpi_run "${2:-}" ;;
     esac
 }
 stage_name=$1
+if [[ $1 == assess ]]; then
+    assessment_role=${2:-auto}
+    if [[ $assessment_role == auto ]]; then
+        assessment_role=login
+        if [[ -n ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]]; then assessment_role=compute; fi
+    fi
+    stage_name=assess-$assessment_role
+fi
 if [[ $1 == test && $# -gt 1 ]]; then
     [[ $# == 2 && $2 =~ ^[12]$ ]] || die "Usage: ./check test [1|2]"
     stage_name=test-$2
 fi
-if [[ $1 == mpi || $1 == rank ]]; then
+if [[ $1 == mpi || $1 == rank || $1 == research || $1 == research-rank ]]; then
     [[ ${2:-} =~ ^[12]$ ]] || die "Usage: ./check mpi 1|2"
     stage_name=$1-$2
 fi
@@ -264,13 +293,14 @@ cat > 'submit' <<'END_FILE'
 set -euo pipefail
 cd "$(dirname "$0")"
 usage() {
-    echo "Usage: ./submit [--dry-run] slurm|pbs local|one|two|both|images|python|feature [scheduler options...]"
+    echo "Usage: ./submit [--dry-run] slurm|pbs TASK [scheduler options...]"
+    echo "Tasks: assess, assess-build, local, one, two, both, images, python, feature, research-one, research-two, research-both"
     echo "both submits one and two, with an afterok dependency. local runs the full non-MPI comparison."
 }
 dry=0
 if [[ ${1:-} == --dry-run ]]; then dry=1; shift; fi
 if [[ ${1:-} == --help ]]; then usage; exit; fi
-[[ $# -ge 2 && $1 =~ ^(slurm|pbs)$ && $2 =~ ^(local|one|two|both|images|python|feature)$ ]] || { usage >&2; exit 2; }
+[[ $# -ge 2 && $1 =~ ^(slurm|pbs)$ && $2 =~ ^(assess|assess-build|local|one|two|both|images|python|feature|research-one|research-two|research-both)$ ]] || { usage >&2; exit 2; }
 scheduler=$1
 request=$2
 shift 2
@@ -278,17 +308,21 @@ extra=("$@")
 submit_job() {
     local task=$1 dependency=${2:-} file=$1 result
     local -a command
-    if [[ $task != one && $task != two ]]; then file=compute; fi
+    case $task in
+        research-*) file=${task#research-} ;;
+        one|two) ;;
+        *) file=compute ;;
+    esac
     if [[ $scheduler == slurm ]]; then
         command=(sbatch --parsable)
         if (( ${#extra[@]} )); then command+=("${extra[@]}"); fi
         if [[ -n $dependency ]]; then command+=("--dependency=afterok:$dependency" --kill-on-invalid-dep=yes); fi
-        if [[ $file == compute ]]; then command+=("--export=ALL,AP_CHECK_TASK=$task"); fi
+        if [[ $file == compute || $task == research-* ]]; then command+=("--export=ALL,AP_CHECK_TASK=$task"); fi
     else
         command=(qsub)
         if (( ${#extra[@]} )); then command+=("${extra[@]}"); fi
         if [[ -n $dependency ]]; then command+=(-W "depend=afterok:$dependency"); fi
-        if [[ $file == compute ]]; then command+=(-v "AP_CHECK_TASK=$task"); fi
+        if [[ $file == compute || $task == research-* ]]; then command+=(-v "AP_CHECK_TASK=$task"); fi
     fi
     command+=("jobs/$file.$scheduler")
     printf '%q ' "${command[@]}"; printf '\n'
@@ -306,6 +340,9 @@ submit_job() {
 if [[ $request == both ]]; then
     submit_job one
     submit_job two "$submitted"
+elif [[ $request == research-both ]]; then
+    submit_job research-one
+    submit_job research-two "$submitted"
 else
     submit_job "$request"
 fi
@@ -349,6 +386,20 @@ export JOBS=2
 # export MPI_LIBDIRS=/opt/mpi/lib:/opt/fabric/lib
 # export SRUN_MPI=pmix
 # export MPI_LAUNCHER="mpiexec -n 2"
+# Optional native and container timings after rebuilding the MPI probe.
+# export AP_MPI_TIMING=1
+
+# Separate approved application image. See RESEARCH.md for this site's MPI ABI.
+# export RESEARCH_SIF=/shared/images/lammps.sif
+# export RESEARCH_SHA256=replace_with_trusted_lowercase_sha256
+# export LAMMPS_BIN=/usr/bin/lmp
+# Optional host executable instead of the in-image LAMMPS.
+# export LAMMPS_HOST_BIN=/shared/apps/lammps/bin/lmp
+# export LAMMPS_HOST_SHA256=replace_with_trusted_lowercase_sha256
+# Optional check only on sites expecting this provider.
+# export RESEARCH_FI_INFO=/opt/fabric/bin/fi_info
+# export RESEARCH_FI_PROVIDER=cxi
+
 # To use your site's approved SIF instead of creating the minimal test image:
 # export SIF=/shared/images/site.sif
 # export SIF_SHA256=<trusted-lowercase-sha256>
@@ -366,8 +417,613 @@ cat > 'site-cases.example' <<'END_FILE'
 # gpu|<sha256>|/shared/images/accelerated.sif|/shared/tests/check-devices.sh|nv
 # solver|<sha256>|/shared/images/solver.sif
 END_FILE
+cat > 'scripts/assess.sh' <<'END_FILE'
+# shellcheck shell=bash
+# Inventory the current host. One failed capability must not mask the others.
+assess_row() {
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$assessment/results.tsv"
+    printf 'assessment=%s result=%s note=%s\n' "$1" "$2" "$3"
+}
+
+# A conditional around a shell function suppresses errexit inside it. Run the
+# probe separately so intermediate failures (including bad digests) still stop it.
+assess_trial() {
+    local file=$assessment/$1.log
+    shift
+    (set -e; "$@") > "$file" 2>&1 &
+    if wait "$!"; then trial=ok
+    else trial=failed; printf 'assessment_detail=%s\n' "$file"; tail -n 3 "$file" || :; fi
+}
+
+assess_exec() (
+    local parent=$1
+    [[ $parent == /* && -d $parent && -w $parent && -x $parent ]] || return 1
+    dir=$(mktemp -d "$parent/apptainer-assess.XXXXXXXX")
+    trap 'rm -f -- "$dir/exec-test"; rmdir -- "$dir"' EXIT
+    cp "$(type -P true)" "$dir/exec-test"
+    "$dir/exec-test"
+)
+
+assess_mapping() {
+    local db=$1
+    [[ -r $db ]] && awk -F: -v account="$(id -un 2>/dev/null || echo "$UID")" -v uid="$UID" '
+        ($1 == account || $1 == uid) && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $3 >= 65536 { ok=1 }
+        END { exit !ok }' "$db"
+}
+
+assess_python() {
+    select_ca
+    python3 -I -S -c 'import ssl,sys
+if sys.version_info < (3,10) or sys.implementation.name != "cpython":
+    raise SystemExit("Load CPython 3.10+ for the Python fixture.")
+ctx = ssl.create_default_context(cafile=sys.argv[1])
+count = ctx.cert_store_stats()["x509_ca"]
+print("python=%s ssl=%s trusted_ca_count=%d" % (sys.version.split()[0], ssl.OPENSSL_VERSION, count))
+if not count: raise SystemExit("No trusted CA in bundle")' "$CA_BUNDLE"
+}
+
+assess_wheels() {
+    verify "$ROOT/dist/$PIP_WHEEL" "$PIP_SHA"
+    verify "$ROOT/dist/$IDNA_WHEEL" "$IDNA_SHA"
+}
+
+assess_rpm_deps() {
+    local cmd
+    for cmd in rpmbuild rpm rpm2cpio cpio; do
+        command -v "$cmd" || die "Missing $cmd"
+    done
+    for cmd in gcc make libseccomp-devel pkgconfig; do
+        rpm -q --whatprovides "$cmd" || die "Check the spec requirement for $cmd."
+    done
+}
+
+assess_inputs() {
+    local cmd missing=''
+    for cmd in make gcc pkg-config tar gzip sha256sum awk sed grep; do
+        if ! type -P "$cmd" >/dev/null; then missing+=" $cmd"; fi
+    done
+    if [[ ${USE_STAGED_GO:-0} == 1 ]]; then
+        [[ -r $ROOT/dist/$GO_ARCHIVE ]] || missing+=" $GO_ARCHIVE"
+    elif ! type -P go >/dev/null; then missing+=" go"; fi
+    [[ -r $ROOT/dist/$ARCHIVE ]] || missing+=" $ARCHIVE"
+    if [[ -n $missing ]]; then
+        assess_row source-inputs REVIEW "Missing commands or local archives:$missing"
+    else
+        assess_row source-inputs OBSERVED "Commands and archives visible. Run the build assessment to check hashes, versions and headers."
+    fi
+}
+
+assess_mpi() {
+    local wrapper=${MPICC:-mpicc} launcher=${MPI_LAUNCHER:-}
+    if [[ -z $launcher && -n ${SLURM_JOB_ID:-} ]]; then launcher=srun; fi
+    if [[ -z $launcher && -n ${PBS_JOBID:-} ]]; then launcher=mpiexec; fi
+    printf 'mpi_wrapper=%s launcher=%s\n' "$(type -P "$wrapper" || echo absent)" "${launcher%% *}"
+    if [[ $compile == 1 && $gate != BLOCKED && $scratch_ok == ok ]] && type -P "$wrapper" >/dev/null; then
+        assess_trial mpi-compile assess_mpi_compile "$wrapper"
+        if [[ $trial == ok ]]; then
+            assess_row mpi-compile "$gate" "Compiled the kit MPI program. No ranks were launched."
+        else assess_row mpi-compile BLOCKED "Select the matching site compiler wrapper and headers."; fi
+    else assess_row mpi-compile REVIEW "Check MPICC on the build host or provide a verified prebuilt MPI program."; fi
+    if [[ -n $launcher ]] && type -P "${launcher%% *}" >/dev/null; then
+        assess_row mpi-launch OBSERVED "Launcher visible. Placement and process manager compatibility require an allocation test."
+    else assess_row mpi-launch REVIEW "Run inside an allocation with a matching launcher."; fi
+    if type -P fi_info >/dev/null || pkg-config --exists libfabric 2>/dev/null; then
+        assess_row libfabric OBSERVED "fi_info or libfabric metadata visible. Confirm provider use in a two-node workload."
+    else assess_row libfabric REVIEW "Check fabric modules and binds. MPI may use another transport."; fi
+}
+
+assess_mpi_compile() {
+    prepare_build_tmp
+    "$1" -O2 "$ROOT/src/mpi.c" -o "$assessment/mpi-probe"
+    test -x "$assessment/mpi-probe"
+}
+
+assess_host() {
+    local role=${1:-auto} compile=${ASSESS_COMPILE:-} assessment trial gate=CANDIDATE
+    local scratch tmp gotmp imgtmp work_ok scratch_ok go_ok img_ok build=REVIEW cmd missing=''
+    case $role in
+        auto) role=login; if [[ -n ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]]; then role=compute; fi ;;
+        login|compute|build) ;;
+        *) die "Usage: ./check assess [login|compute|build]" ;;
+    esac
+    if [[ -z $compile ]]; then compile=0; if [[ $role == build ]]; then compile=1; fi; fi
+    [[ $compile =~ ^[01]$ ]] || die "ASSESS_COMPILE must be 0 or 1."
+    assessment=$(mktemp -d "$WORK/assessment.XXXXXXXX")
+    printf 'assessment_role=%s compile=%s\nassessment_file=%s/results.tsv\n' "$role" "$compile" "$assessment"
+    printf 'capability\tresult\tnote\n' > "$assessment/results.tsv"
+    printf 'existing_apptainer=%s (optional reference)\n' "$(type -P apptainer || echo absent)"
+    storage_info
+    scratch=$(build_tmp_parent)
+    tmp=${scratch:-${TMPDIR:-/tmp}}
+    gotmp=${scratch:-${GOTMPDIR:-$tmp}}
+    imgtmp=${scratch:-${APPTAINER_TMPDIR:-$tmp}}
+    assess_trial work-exec assess_exec "$WORK"
+    work_ok=$trial
+    assess_trial build-exec assess_exec "$tmp"
+    scratch_ok=$trial
+    assess_trial go-exec assess_exec "$gotmp"
+    go_ok=$trial
+    assess_trial image-exec assess_exec "$imgtmp"
+    img_ok=$trial
+    printf 'work_exec=%s build_tmp_exec=%s go_tmp_exec=%s image_tmp_exec=%s\n' "$work_ok" "$scratch_ok" "$go_ok" "$img_ok"
+    if [[ $work_ok == ok ]]; then assess_row private-work OBSERVED "Created and executed a file in private WORK."
+    else assess_row private-work BLOCKED "Choose shared executable WORK where the account can create files."; fi
+
+    assess_trial host-policy host_policy
+    if [[ $trial != ok ]]; then gate=BLOCKED
+    elif [[ $REQUIRE_HOST_FIPS != 1 ]]; then gate=LAB_ONLY; fi
+    grep '^host_fips=' "$assessment/host-policy.log" || :
+    case $gate in
+        BLOCKED) assess_row host-policy BLOCKED "Review the host flag, policy and Go overrides with the site." ;;
+        LAB_ONLY) assess_row host-policy LAB_ONLY "Host FIPS enforcement disabled. Exclude from site qualification." ;;
+        *) assess_row host-policy OBSERVED "Host policy gate passed. Provider behavior and approval are separate." ;;
+    esac
+
+    assess_inputs
+    if [[ $gate == BLOCKED || $work_ok != ok || $scratch_ok != ok || $go_ok != ok ]]; then
+        build=BLOCKED
+        assess_row source-build "$build" "Check host policy and executable WORK, TMPDIR and GOTMPDIR."
+    elif [[ $compile == 0 ]]; then
+        assess_row source-build REVIEW "Run ./check assess build where compilation is allowed."
+    else
+        assess_trial can-build "$ROOT/check" can-build
+        if [[ $trial == ok ]]; then
+            build=$gate
+            assess_row source-build "$build" "Source hash, compiler, headers, libseccomp and Go probe passed. Next run ./check build."
+        else
+            build=BLOCKED
+            assess_row source-build "$build" "Inspect can-build.log for missing input, development tools or FIPS probe failure."
+        fi
+    fi
+
+    for cmd in mksquashfs ldd install; do
+        if ! type -P "$cmd" >/dev/null; then missing+=" $cmd"; fi
+    done
+    if [[ ${PROOF_OPENSSL:-0} == 1 ]]; then
+        if ! type -P rpm >/dev/null; then missing+=" rpm"; fi
+        [[ -x /usr/bin/openssl ]] || missing+=" /usr/bin/openssl"
+        [[ -r /lib64/libcrypto.so.3 ]] || missing+=" libcrypto.so.3"
+        [[ -r /usr/lib64/ossl-modules/fips.so ]] || missing+=" fips.so"
+        [[ -r /etc/pki/tls/openssl.cnf ]] || missing+=" openssl.cnf"
+        if [[ ${PROOF_GCC:-0} == 1 && ! -x /usr/bin/gcc ]]; then missing+=" /usr/bin/gcc"; fi
+    fi
+    if [[ $gate == BLOCKED || $img_ok != ok || $work_ok != ok || -n $missing ]]; then
+        assess_row sif-assembly BLOCKED "Check policy and storage. Missing tools or files:${missing:- none}."
+    else assess_row sif-assembly "$gate" "Local assembly inputs only. Use ./check image after building the private CLI."; fi
+
+    assess_trial runtime runtime_checks
+    if [[ $trial == ok && $work_ok == ok && $gate != BLOCKED ]]; then
+        cat "$assessment/runtime.log"
+        assess_row direct-runtime "$gate" "Namespaces, FUSE access and a mount helper are available. Test actual SIF execution."
+    else assess_row direct-runtime BLOCKED "Check runtime.log, host policy and private WORK execution."; fi
+    if assess_mapping /etc/subuid && assess_mapping /etc/subgid &&
+       type -P newuidmap >/dev/null && type -P newgidmap >/dev/null; then
+        assess_row multi-id OBSERVED "Local subordinate ranges and tools visible. A recipe must test effective permission."
+    else assess_row multi-id REVIEW "Check centrally managed mappings and helpers only for recipes needing multiple owners."; fi
+
+    assess_trial rpm-inputs assess_rpm_deps
+    if [[ $trial != ok ]]; then
+        assess_row rpm-build BLOCKED "Use a provisioned RPM builder and system development RPMs. See rpm-inputs.log."
+    else assess_row rpm-build "$build" "RPM tools and development providers visible. Source checks also required."; fi
+    assess_trial python assess_python
+    if [[ $trial == ok ]]; then
+        cat "$assessment/python.log"
+        assess_row python-ca OBSERVED "Host CPython and public trust bundle loaded. No DoD chain or HTTPS test."
+    else assess_row python-ca REVIEW "Check Python version, SSL support and CA_BUNDLE."; fi
+    assess_trial wheels assess_wheels
+    if [[ $trial == ok ]]; then assess_row offline-wheels OBSERVED "Both pinned wheel digests match."
+    else assess_row offline-wheels REVIEW "Use ./check fetch --python on a connected host."; fi
+    assess_mpi
+    echo "Assessment complete. PASS means the inventory ran. Review each result before scheduling work."
+}
+END_FILE
+cat > 'scripts/packages.sh' <<'END_FILE'
+# shellcheck shell=bash
+# Discover what this account can see. Never request installation or change repos.
+package_cli() {
+    local role=$1 path=$2 owner release
+    if [[ -z $path ]]; then printf 'package_cli=%s absent\n' "$role"; return; fi
+    if [[ ! -f $path || ! -x $path ]]; then
+        printf 'package_cli=%s path=%s unavailable\n' "$role" "$path"
+        return
+    fi
+    path=$(readlink -f "$path") || return 1
+    release=$("$path" version 2>/dev/null) || release=unavailable
+    owner=$(rpm -qf --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$path" 2>/dev/null) || owner=unconfirmed
+    printf 'package_cli=%s path=%s version=%s rpm_owner=%s\n' "$role" "$path" "${release%%$'\n'*}" "$owner"
+}
+
+# DNF 4 and 5 both provide repoquery. Ask the resolver for the highest EVR
+# of each architecture instead of sorting package releases as strings.
+package_dnf_rows() {
+    local tool=$1 mode=--cacheonly
+    if [[ $2 == --refresh ]]; then mode=--refresh; fi
+    "$tool" -q "$mode" repoquery --available --latest-limit=1 \
+        --queryformat '%{name}|%{evr}|%{arch}|%{repoid}'$'\n' apptainer
+}
+
+package_zypp_rows() {
+    # A successful metadata query with no matches returns ZYPPER_EXIT_INF_CAP_NOT_FOUND.
+    local xml rc=0
+    xml=$(zypper --non-interactive --no-refresh --xmlout search --details --match-exact --type package apptainer) || rc=$?
+    if [[ $rc == 104 ]]; then return 0; fi
+    [[ $rc == 0 ]] || return "$rc"
+    printf '%s\n' "$xml" |
+        python3 -I -S -c '
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.stdin)
+for node in root.iter("solvable"):
+    item = node.attrib
+    if item.get("kind") != "package" or item.get("name") != "apptainer":
+        continue
+    repo = item.get("repository", "")
+    if repo in ("", "(System Packages)", "System Packages", "@System"):
+        continue
+    print("|".join(("apptainer", item["edition"], item["arch"], repo)))
+'
+}
+
+package_inventory() (
+    set -o pipefail
+    export LC_ALL=C
+    local mode=${1:-} manager arch installed name evr native vendor src cli rows repo latest='' source=''
+    local pin_match=no current='' installed_match=absent rc upstream
+    [[ -z $mode || $mode == --refresh ]] || die "Usage: ./check packages [--refresh]"
+    arch=$(uname -m)
+    printf 'kit_source_target=%s native_arch=%s\n' "$VERSION" "$arch"
+    cli=$(type -P apptainer || :)
+    package_cli PATH "$cli"
+    if [[ -n ${SYSTEM_APPTAINER:-} && $SYSTEM_APPTAINER != "$cli" ]]; then
+        package_cli reference "$SYSTEM_APPTAINER"
+    fi
+    if [[ -n ${RPM_APPTAINER:-} && $RPM_APPTAINER != "$cli" ]]; then
+        package_cli rpm-test "$RPM_APPTAINER"
+    fi
+    if [[ -x $APP ]]; then package_cli private "$APP"; fi
+    command -v rpm >/dev/null || die "RPM inventory unavailable. No rpm command on this host."
+    installed=$(rpm -qa --qf '%{NAME}|%{EPOCHNUM}:%{VERSION}-%{RELEASE}|%{ARCH}|%{VENDOR}|%{SOURCERPM}\n' 'apptainer*') ||
+        die "Could not read the installed RPM database."
+    while IFS='|' read -r name evr native vendor src; do
+        [[ -n $name ]] || continue
+        evr=${evr#0:}
+        printf 'installed_rpm=%s evr=%s arch=%s vendor=%s source_rpm=%s\n' "$name" "$evr" "$native" "$vendor" "$src"
+        if [[ $name == apptainer && $native == "$arch" ]]; then
+            if [[ -n $current ]]; then current=multiple; else current=$evr; fi
+        fi
+    done <<< "$installed"
+    printf 'installed_apptainer_native=%s\n' "${current:-absent}"
+    if command -v zypper >/dev/null; then
+        manager=zypper
+    elif command -v dnf >/dev/null; then
+        manager=dnf
+    elif command -v yum >/dev/null; then
+        manager=yum
+    else
+        die "Repository candidate unknown. No zypper, dnf or DNF-compatible yum."
+    fi
+    printf 'package_manager=%s metadata=%s\n' "$manager" "${mode:-cache-only}"
+    # Error details from repository plugins can contain private URLs. Do not
+    # include them in the site evidence. A failed query never proves absence.
+    if [[ $manager == zypper ]]; then
+        [[ -z $mode ]] || die "This SUSE inventory uses the site cache only. Ask the administrator to refresh it, then use ./check packages."
+        command -v python3 >/dev/null || die "Load Python 3 for parsing zypper XML."
+        rows=$(package_zypp_rows 2>/dev/null) || die "Candidate unknown. Review cached zypper metadata and repository access."
+    else
+        rows=$(package_dnf_rows "$manager" "$mode" 2>/dev/null) ||
+            die "Candidate unknown. Check repository access and repoquery support. See PACKAGES.md."
+    fi
+    while IFS='|' read -r name evr native repo; do
+        [[ $name == apptainer && $native == "$arch" && -n $repo && $repo != @System ]] || continue
+        evr=${evr#0:}
+        [[ $evr =~ ^[0-9][a-zA-Z0-9_.:+~^-]*-[a-zA-Z0-9_.+~^]+$ ]] || die "Unrecognized RPM edition in package results."
+        if [[ $repo == *://* || $repo == *@* ]]; then repo=redacted; fi
+        printf 'repository_rpm=apptainer evr=%s arch=%s repo=%s\n' "$evr" "$native" "$repo"
+        if [[ -n $latest && $evr != "$latest" ]]; then
+            [[ $manager == zypper ]] || die "Conflicting latest results from repoquery. Review the package list."
+            rc=0
+            zypper --non-interactive --no-refresh versioncmp "$evr" "$latest" >/dev/null 2>&1 || rc=$?
+            case $rc in
+                11) ;;  # First version is newer.
+                12) continue ;;
+                0) source="$source, $repo"; continue ;;
+                *) die "zypper could not compare repository editions." ;;
+            esac
+        elif [[ -n $latest ]]; then
+            source="$source, $repo"
+            continue
+        fi
+        latest=$evr
+        source=$repo
+    done <<< "$rows"
+    [[ -n $latest ]] || die "No native apptainer candidate confirmed in visible metadata. Check the site mirror and cache."
+    upstream=${latest#*:}
+    upstream=${upstream%-*}
+    if [[ $upstream == "$VERSION" ]]; then pin_match=yes; fi
+    if [[ $current == multiple ]]; then installed_match=multiple
+    elif [[ $current == "$latest" ]]; then installed_match=yes
+    elif [[ -n $current ]]; then installed_match=no; fi
+    printf 'latest_visible_rpm=apptainer evr=%s arch=%s repo=%s\n' "$latest" "$arch" "$source"
+    printf 'installed_matches_visible_evr=%s visible_version_matches_kit=%s\n' "$installed_match" "$pin_match"
+    echo "Inventory only. Cache age, site policy, signatures, dependencies, runtime behavior and FIPS approval require separate review."
+)
+END_FILE
+cat > 'scripts/research.sh' <<'END_FILE'
+# shellcheck shell=bash
+# The research image is independent of the primary shell proof. An environment
+# module that works on one rank may be absent on another, so compare settings.
+research_profile() {
+    printf '%s\0' "${RESEARCH_SIF:-}" "${LAMMPS_BIN:-/usr/bin/lmp}" \
+        "${LAMMPS_HOST_BIN:-}" "${LAMMPS_HOST_SHA256:-}" "${MPI_BINDS:-}" "${MPI_LIBDIRS:-}" \
+        "${FI_PROVIDER:-}" "${RESEARCH_FI_PROVIDER:-}" "${RESEARCH_FI_INFO:-fi_info}" \
+        "${OVERLAY_MODE:-auto}" | sha256sum | awk '{print $1}'
+}
+
+research_inputs() {
+    local item
+    local -a mounts
+    [[ ${RESEARCH_SIF:-} =~ ^/[A-Za-z0-9_./+-]+$ && ${RESEARCH_SHA256:-} =~ ^[0-9a-f]{64}$ ]] ||
+        die "Set RESEARCH_SIF and its trusted RESEARCH_SHA256. See RESEARCH.md."
+    verify "$RESEARCH_SIF" "$RESEARCH_SHA256"
+    [[ ${LAMMPS_BIN:-/usr/bin/lmp} =~ ^/[A-Za-z0-9_./+-]+$ ]] || die "LAMMPS_BIN must be an absolute in-image path."
+    if [[ -n ${LAMMPS_HOST_BIN:-} ]]; then
+        [[ $LAMMPS_HOST_BIN =~ ^/[A-Za-z0-9_./+-]+$ && -x $LAMMPS_HOST_BIN &&
+           ${LAMMPS_HOST_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || die "Set a trusted executable and LAMMPS_HOST_SHA256."
+        verify "$LAMMPS_HOST_BIN" "$LAMMPS_HOST_SHA256"
+    fi
+    if [[ -n ${MPI_BINDS:-} ]]; then
+        IFS=, read -r -a mounts <<< "$MPI_BINDS"
+        for item in "${mounts[@]}"; do
+            [[ $item =~ ^/[A-Za-z0-9_./+-]+:/[A-Za-z0-9_./+-]+:ro$ ]] ||
+                die "Use comma-separated absolute source:destination:ro paths in MPI_BINDS."
+        done
+    fi
+    [[ -z ${MPI_LIBDIRS:-} || $MPI_LIBDIRS =~ ^/[A-Za-z0-9_./+-]+(:/[A-Za-z0-9_./+-]+)*$ ]] ||
+        die "Use colon-separated absolute library directories in MPI_LIBDIRS."
+}
+
+research_rank() {
+    [[ $# == 5 && $1 =~ ^[12]$ && $2 =~ ^(system|user)$ ]] || die "Use ./check research 1 or 2."
+    local runtime_role=$2 scratch host bin=${LAMMPS_BIN:-/usr/bin/lmp}
+    local -a cli opts=(--userns --no-home --no-mount cwd --pwd /)
+    [[ $3 == "${RESEARCH_SHA256:-}" && $5 == "$(research_profile)" ]] ||
+        die "Rank settings differ from launcher. Check module and environment propagation."
+    research_inputs
+    verify "$ROOT/src/lj.in" "$4"
+    if [[ $runtime_role == system ]]; then
+        check_system
+        APP=$SYSTEM_BIN
+    else
+        verify_install
+    fi
+    runtime_checks
+    scratch=$(mktemp -d "$WORK/lj.XXXXXXXX")
+    configure_exec "$scratch"
+    host=$(hostname -s)
+    opts+=(--bind "$ROOT/src/lj.in:/proof/lj.in:ro")
+    if [[ -n ${LAMMPS_HOST_BIN:-} ]]; then
+        bin=/proof/lmp
+        opts+=(--bind "$LAMMPS_HOST_BIN:$bin:ro")
+    fi
+    if [[ -n ${MPI_BINDS:-} ]]; then opts+=(--bind "$MPI_BINDS"); fi
+    if [[ -n ${MPI_LIBDIRS:-} ]]; then export APPTAINERENV_LD_LIBRARY_PATH=$MPI_LIBDIRS; fi
+    # Preserve PMI and fabric variables supplied by the launcher. Only a
+    # requested provider query is mandatory. fi_info cannot prove actual use.
+    # shellcheck disable=SC2016
+    "${cli[@]}" exec "${opts[@]}" "$RESEARCH_SIF" /bin/sh -ec '
+        test "$(id -u)" = "$1" && test "$1" != 0 || exit 21
+        machine=$(cat /proc/sys/kernel/hostname)
+        test "${machine%%.*}" = "$2" || exit 22
+        test -x "$3" || { echo "Missing LAMMPS executable $3" >&2; exit 23; }
+        export OMP_NUM_THREADS=1
+        printf "rank_host=%s inside_uid=%s FI_PROVIDER=%s\n" "$2" "$1" "${FI_PROVIDER:-auto}"
+        if command -v ldd >/dev/null; then ldd "$3" || echo "No dynamic dependency report"; fi
+        if test -n "$4"; then
+            providers=$("$5" -p "$4")
+            printf "%s\n" "$providers"
+            found=no
+            while read -r field value rest; do
+                if test "$field" = provider: && test "${value%%;*}" = "$4"; then found=yes; fi
+            done <<PROVIDERS
+$providers
+PROVIDERS
+            test "$found" = yes || { echo "Provider $4 unavailable" >&2; exit 24; }
+            printf "advertised_provider=%s\n" "$4"
+        fi
+        exec "$3" -in /proof/lj.in -log none -echo none
+    ' check "$UID" "$host" "$bin" "${RESEARCH_FI_PROVIDER:-}" "${RESEARCH_FI_INFO:-fi_info}"
+    printf 'AP_LJ_NODE host=%s\n' "$host"
+}
+
+# LAMMPS prints the processor grid and final marker once per MPI world. Two
+# independent serial launches must never qualify as a two-process calculation.
+research_result() {
+    LC_ALL=C awk -v expected="$1" -v side="$2" '
+        /AP_LJ_NODE host=/ {
+            sub(/^.*AP_LJ_NODE host=/,"")
+            if ($1 !~ /^[a-zA-Z0-9_.-]+$/) bad=1
+            if (!seen[$1]++) hosts++
+            done++
+        }
+        /2 by 1 by 1 MPI processor grid/ {grid++}
+        /AP_LJ_DONE / {
+            results++
+            if ($0 !~ /AP_LJ_DONE step=10 atoms=384 energy=/) bad=1
+            sub(/^.* energy=/,"")
+            if ($1 !~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/) bad=1
+            energy=$1
+        }
+        END {
+            if (bad || done!=2 || hosts!=expected || grid!=1 || results!=1) exit 1
+            printf "RESEARCH_RESULT=PASS runtime=%s nodes=%d ranks=2 steps=10 atoms=384 energy=%s\n", side,hosts,energy
+        }
+    ' "$3" || die "Expected one LAMMPS calculation on two ranks, 384 atoms and the requested host count."
+}
+
+research_launch() {
+    local nodes=$1 output
+    local -a launcher
+    mpi_launcher "$nodes"
+    output=$comparison/$runtime_role.output
+    printf 'Launcher: '; printf '%q ' "${launcher[@]}"; echo
+    "${launcher[@]}" "$ROOT/check" research-rank "$nodes" "$runtime_role" \
+        "$RESEARCH_SHA256" "$input_sha" "$profile_sha" 2>&1 | tee "$output"
+    research_result "$nodes" "$runtime_role" "$output" | tee "$comparison/$runtime_role.result"
+}
+
+research_energies() {
+    LC_ALL=C awk -F 'energy=' '
+        NR==1 {ref=$2}
+        NR==2 {candidate=$2}
+        END {
+            if (NR!=2 || ref=="" || candidate=="") exit 1
+            mag=ref<0 ? -ref : ref
+            difference=candidate-ref
+            if (difference<0) difference=-difference
+            if (difference>1e-8*(mag>1 ? mag : 1)) exit 1
+        }
+    ' "$1" "$2"
+}
+
+research_run() {
+    local nodes=$1 comparison summary system=UNTESTED failed=0 total=0 input_sha profile_sha side
+    [[ $nodes =~ ^[12]$ ]] || die "Use ./check research 1 or 2."
+    research_inputs
+    if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then check_system; system=$("$SYSTEM_BIN" version); fi
+    verify_install
+    input_sha=$(digest "$ROOT/src/lj.in")
+    profile_sha=$(research_profile)
+    mkdir -p "$WORK/comparisons"
+    comparison=$(mktemp -d "$WORK/comparisons/$(date -u +%Y%m%dT%H%M%SZ)-research-$nodes-XXXXXXXX")
+    summary=$comparison/summary.md
+    printf 'Comparison summary %s\n' "$summary"
+    {
+        printf '# LAMMPS on %s node(s)\n\n' "$nodes"
+        printf 'System %s and user build %s. UID %s.\n\n' "$system" "$("$APP" version)" "$UID"
+        printf 'research_sif_sha256=%s\n\ninput_sha256=%s\n\nprofile_sha256=%s\n\n' "$RESEARCH_SHA256" "$input_sha" "$profile_sha"
+        printf '| Workload | System | User | Result |\n| --- | --- | --- | --- |\n'
+    } | tee "$summary"
+    workload_row "lammps-$nodes" research_launch "$nodes"
+    printf '\n' >> "$summary"
+    for side in system user; do
+        if [[ -s $comparison/$side.result ]]; then cat "$comparison/$side.result" | tee -a "$summary"; fi
+    done
+    if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then check_system; fi
+    sha256sum -c "$WORK/installation.sha256"
+    verify "$ROOT/src/lj.in" "$input_sha"
+    verify "$RESEARCH_SIF" "$RESEARCH_SHA256"
+    ((failed == 0 && total == 1)) || die "Review the LAMMPS logs in $comparison."
+    if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then
+        if ! research_energies "$comparison/system.result" "$comparison/user.result"; then
+            echo "energy_comparison=REVIEW" | tee -a "$summary"
+            die "LAMMPS final energies differ beyond tolerance. Review both results."
+        fi
+        echo "energy_comparison=MATCH" | tee -a "$summary"
+    fi
+    echo "Functional run only. Fabric selection and performance remain unverified." | tee -a "$summary"
+}
+END_FILE
+cat > 'src/lj.in' <<'END_FILE'
+# Two MPI processes must share one world. A serial build must reject this grid.
+units lj
+atom_style atomic
+boundary p p p
+processors 2 1 1
+lattice fcc 0.85
+region cell block 0 6 0 4 0 4
+create_box 1 cell
+create_atoms 1 box
+mass 1 1.0
+pair_style lj/cut 2.5
+pair_coeff 1 1 1.0 1.0
+velocity all create 0.5 174391 loop all
+fix integrate all nve
+timestep 0.002
+thermo 10
+thermo_style custom step atoms temp pe ke etotal
+run 10
+print "AP_LJ_DONE step=$(step:%.0f) atoms=$(atoms:%.0f) energy=$(etotal:%.12g)"
+END_FILE
+cat > 'examples/research.def' <<'END_FILE'
+Bootstrap: localimage
+From: {{ base }}
+
+# Supply an approved local Python 3.10+ base and the kit's staged wheels.
+# Host MPI, fabric libraries and public CA files stay outside this image.
+%files
+    {{ wheels }}/pip-26.3.1-py3-none-any.whl /opt/site-wheels/pip-26.3.1-py3-none-any.whl
+    {{ wheels }}/idna-3.22-py3-none-any.whl /opt/site-wheels/idna-3.22-py3-none-any.whl
+
+%post
+    python3 -I -S - <<'PY'
+import hashlib
+from pathlib import Path
+import runpy
+import sys
+
+if sys.version_info < (3, 10):
+    raise SystemExit("Use a Python 3.10+ base image.")
+# Reserve file bind destinations for hosts without a writable overlay.
+Path("/proof").mkdir(exist_ok=True)
+for path in ("/proof/lj.in", "/proof/lmp", "/opt/site-ca.pem"):
+    Path(path).touch(exist_ok=False)
+wheels = Path("/opt/site-wheels")
+pip = wheels / "pip-26.3.1-py3-none-any.whl"
+idna = wheels / "idna-3.22-py3-none-any.whl"
+for wheel, expected in (
+    (pip, "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"),
+    (idna, "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"),
+):
+    if hashlib.sha256(wheel.read_bytes()).hexdigest() != expected:
+        raise SystemExit("Unexpected wheel digest for " + wheel.name)
+sys.path.insert(0, str(pip))
+sys.argv = ["pip", "--isolated", "--no-cache-dir", "--disable-pip-version-check",
+            "install", "--no-index", "--no-deps", "--only-binary=:all:",
+            "--target", "/opt/site-python", str(idna)]
+runpy.run_module("pip", run_name="__main__")
+PY
+
+%environment
+    export PYTHONPATH=/opt/site-python${PYTHONPATH:+:$PYTHONPATH}
+    if test -s /opt/site-ca.pem; then
+        export SSL_CERT_FILE=/opt/site-ca.pem
+        export REQUESTS_CA_BUNDLE=/opt/site-ca.pem
+        export PIP_CERT=/opt/site-ca.pem
+    fi
+
+%test
+    python3 -I -S -c 'import sys,ssl; sys.path.insert(0,"/opt/site-python"); import idna; assert idna.__file__.startswith("/opt/site-python/") and idna.encode("bücher.example")==b"xn--bcher-kva.example"; print(idna.__version__, ssl.OPENSSL_VERSION)'
+END_FILE
 cat > 'scripts/rpm.sh' <<'END_FILE'
 # shellcheck shell=bash
+rpm_plan() (
+    local package=${1:-} expected=${2:-} manifest name arch
+    local -a builds
+    command -v rpm >/dev/null || die "Load the native RPM tools."
+    if [[ -z $package && -z $expected ]]; then
+        shopt -s nullglob
+        builds=("$WORK"/rpm.*/RPMS/*/apptainer-site-*.rpm)
+        [[ ${#builds[@]} == 1 ]] || die "Specify one binary RPM by absolute path and trusted SHA-256. See ADMIN.md."
+        package=${builds[0]}
+        manifest=${package%/RPMS/*}/packages.sha256
+        [[ -f $manifest ]] || die "No completed build audit. Check the RPM build log."
+        expected=$(awk -v file="$package" '$2==file {print $1}' "$manifest")
+    fi
+    [[ $package == /*.rpm && $package != *.src.rpm && $expected =~ ^[a-f0-9]{64}$ ]] ||
+        die "Specify an absolute binary RPM path and trusted lowercase SHA-256."
+    verify "$package" "$expected"
+    rpm -K "$package"
+    name=$(rpm -qp --qf '%{NAME}' "$package")
+    arch=$(rpm -qp --qf '%{ARCH}' "$package")
+    [[ $name == apptainer || $name == apptainer-site ]] || die "Expected an Apptainer RPM."
+    [[ $arch == "$(uname -m)" ]] || die "Expected a native binary RPM."
+    rpm -qp --qf 'planned_package=%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' "$package"
+    echo "Local transaction test only. No dependencies are downloaded and no package is installed."
+    rpm -U --test "$package" || die "Review missing dependencies, conflicts, policy or RPM database access with the administrator."
+    echo "Local RPM test passed. Publisher trust, site approval and actual workload tests remain separate."
+)
+
 build_rpm() {
     local cmd top
     for cmd in rpmbuild rpm rpm2cpio cpio gcc pkg-config; do
@@ -481,7 +1137,11 @@ BuildRequires: gcc
 BuildRequires: make
 BuildRequires: libseccomp-devel
 BuildRequires: pkgconfig
+%if 0%{?suse_version}
+Requires: squashfs
+%else
 Requires: squashfs-tools
+%endif
 Requires: squashfuse
 
 %description
@@ -720,6 +1380,8 @@ cat > 'scripts/compute.sh' <<'END_FILE'
 set -eo pipefail
 if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
 case $1 in
+    assess) ./check assess compute ;;
+    assess-build) ./check assess build ;;
     local)
         ./check storage
         if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then ./check test; else ./check smoke; fi ;;
@@ -755,13 +1417,16 @@ cat > 'src/status.py' <<'END_FILE'
 """Summarize existing evidence only. Never execute or source log contents."""
 from pathlib import Path
 from datetime import datetime, timezone
+import os
 import re
 import sys
 import tempfile
 
-STAGES = ("can-build", "preflight", "verify", "build", "image", "linkage", "hello", "login", "test", "test-1",
-          "test-2", "stage-images", "matrix", "python-image", "python", "python-build",
-          "feature", "rpm", "rpm-test", "storage", "smoke", "mpi-1", "mpi-2")
+ASSESS = ("assess-login", "assess-build", "assess-compute")
+RESEARCH = ("research-1", "research-2")
+STAGES = ASSESS + ("packages", "can-build", "preflight", "verify", "build", "image", "linkage", "hello", "login", "test", "test-1",
+          "test-2", "stage-images", "matrix", "python-image", "python", "python-online", "python-build",
+          "feature", "rpm", "rpm-plan", "rpm-test", "storage", "smoke", "mpi-1", "mpi-2") + RESEARCH
 SCOPED = {"image", "linkage", "hello", "login", "test", "test-1", "test-2",
           "storage", "smoke", "mpi-1", "mpi-2"}
 CORE = {"verify", "build", "login", "test", "test-1", "test-2"}
@@ -784,7 +1449,12 @@ def read_attempt(log):
         selected = first(r"^SIF SHA-256 (" + SHA + r")\b", text)
     if not selected:
         selected = first(r"^(" + SHA + r")  /.*\.sif$", text)
-    return dict(stage=stage, result=result[1] if result else "INCOMPLETE",
+    outcome = result[1] if result else "INCOMPLETE"
+    if stage in ASSESS and outcome == "PASS":
+        outcome = "ASSESSED"
+    if stage == "packages":
+        outcome = {"PASS": "INVENTORIED", "FAIL": "UNKNOWN"}.get(outcome, outcome)
+    return dict(stage=stage, result=outcome,
                 host=first(r"^stage=\S+ host=(\S+)", text, "?"),
                 utc=first(r"^stage=.*? utc=(\S+)", text, "?"),
                 job=first(r"^slurm_job=(.*)", text, "unknown").replace(" pbs_job=", "/"),
@@ -792,10 +1462,56 @@ def read_attempt(log):
                 selected=selected, path=log, text=text)
 
 
-def summarize(work, image, selected):
+def site_brief(latest, stamp, selected, research_sha):
+    lines = ["# Site trial for Apptainer", "", "Prepared " + stamp + ". Private draft for site review.",
+             "", "Primary SIF  " + (selected or "unselected"),
+             "Research SIF  " + (research_sha or "unselected"), "",
+             "Latest evidence in this workspace. Confirm the host classes and inputs before signing off.",
+             "", "| Check | Result | Host | UTC | UID | Host FIPS flag |",
+             "| --- | --- | --- | --- | --- | --- |"]
+    fields = [("can-build", "Source prerequisites"), ("build", "Private installation"),
+              ("image", "Local SIF assembly")]
+    if "login" in CORE:
+        fields += [("login", "Paired login check"), ("test", "Paired local capabilities"),
+                   ("test-1", "Paired one-node MPI"), ("test-2", "Paired two-node MPI")]
+    else:
+        fields += [("smoke", "Single-host smoke test"), ("mpi-1", "One-node MPI"), ("mpi-2", "Two-node MPI")]
+    fields += [("matrix", "Distribution images"), ("python", "Python install"),
+               ("python-online", "Python HTTPS"), ("python-build", "Python recipe and install"),
+               ("feature", "Data SIF feature"), ("research-1", "One-node LAMMPS"),
+               ("research-2", "Two-node LAMMPS"), ("packages", "Repository inventory"),
+               ("rpm", "Build and audit RPM"), ("rpm-plan", "Local transaction dry run"),
+               ("rpm-test", "Installed RPM execution")]
+    for stage, label in fields:
+        rec = latest.get(stage)
+        if not rec:
+            lines.append("| {} | UNTESTED | | | | |".format(label))
+            continue
+        uid = first(r"^stage=.*? uid=(\d+)", rec["text"], "?")
+        lab = " (lab)" if "require_host_fips=0" in rec["text"] else ""
+        lines.append("| {} | {}{} | {} | {} | {} | {} |".format(
+            label, rec["result"], lab, rec["host"], rec["utc"], uid, rec["flag"]))
+    lines.extend(["", "Each result covers its own inputs. See [the evidence](summary.md) for versions, "
+                  "per-host prerequisites, comparison logs and any differences between installations.",
+                  "Lab runs are excluded from site qualification. FIPS approval and fabric use require independent review.",
+                  "", "## Instructions to confirm for this system", "",
+                  "- Connected host and trusted sources for downloads, wheels and public CAs",
+                  "- Permitted compiler host, executable scratch, shared installation and SIF location",
+                  "- Approved base image digest, Python requirements and image build procedure",
+                  "- MPI module, process manager, provider, approved binds and scheduler options",
+                  "- Native performance baseline, observed transport and application acceptance criteria",
+                  "- Admin changes, approved RPM, security determination, rollout owner and rollback plan",
+                  "", "## Recommendation pending review", "",
+                  "Document the workloads supported, unresolved gaps, owner and next review date."])
+    return lines
+
+
+def summarize(work, image, selected, research_sha=""):
     latest = {}
     counts = {}
     other = 0
+    research_other = 0
+    scans = {}
     logs = sorted((work / "logs").glob("*"), key=lambda p: (p.stat().st_mtime_ns, p.name))
     for file in logs:
         if not file.is_file():
@@ -804,6 +1520,15 @@ def summarize(work, image, selected):
         if not rec:
             continue
         stage = rec["stage"]
+        if stage in RESEARCH:
+            digest = first(r"^research_sif_sha256=(" + SHA + r")$", rec["text"])
+            if research_sha and digest and digest != research_sha:
+                research_other += 1
+                continue
+            if rec["result"] == "PASS" and (not digest or not research_sha):
+                rec["result"] = "CHECK RESEARCH IMAGE"
+        if stage in ASSESS:
+            scans[stage, rec["host"]] = rec
         if stage in SCOPED and rec["selected"] and rec["selected"] != selected:
             other += 1
             continue
@@ -821,6 +1546,9 @@ def summarize(work, image, selected):
              "| Stage | Result | Host | UTC | Host FIPS | Job Slurm/PBS |",
              "| --- | --- | --- | --- | --- | --- |"]
     detail = ["", "## Recorded binaries", ""]
+    if research_sha or research_other:
+        detail.extend(["Research SIF selection  " + research_sha,
+                       "Other research images omitted  " + str(research_other)])
     for name in ("system.sha256", "installation.sha256"):
         record = work / name
         if record.is_file():
@@ -841,12 +1569,35 @@ def summarize(work, image, selected):
         for line in dict.fromkeys(text.splitlines()):
             if re.match(r"^(?:PRETTY_NAME=|Existing Apptainer on PATH:|System .* and user build |"
                         r"expected_version=|APPTAINER_SUID_INSTALL=|go version go|host_fips=|"
-                        r"go_fips_enabled=|fips_backend=|sha256_provider=|inside_image_fips_probe=|"
+                        r"go_fips_enabled=|fips_backend=|sha256_provider=|inside_image_fips_probe=|planned_package=|"
+                        r"\s*MPI_(?:RESULT=|TIMING=|LIBRARY |MAPPED |(?:native|system|user) run)|"
                         r"image_probe_xpmem=|MPI_RESULT=|image_source=|rpm_candidate=|installed_package=|existing_apptainer=|"
                         r"overlay_mode=|inside_uid=|root_filesystem=|Writable bind round trip|"
+                        r"kit_source_target=|package_cli=|installed_rpm=|installed_apptainer_native=|"
+                        r"package_manager=|repository_rpm=|latest_visible_rpm=|installed_matches_visible_evr=|"
+                        r"assessment_role=|assessment_file=|assessment=|RESEARCH_RESULT=|"
+                        r"research_sif_sha256=|input_sha256=|profile_sha256=|energy_comparison=|"
                         r"selected_sif_sha256=|storage role=|ERROR |FATAL:|\| [\w-]+ \| |"
                         r"Advertised commands|Helper names)", line):
                 detail.append("    " + line)
+    if scans:
+        lines.extend(["", "## Host readiness", "",
+                      "Latest assessment per role and host. CANDIDATE still needs a workload test.",
+                      "", "| Role | Host | Source | RPM | SIF | Runtime | Python CA | MPI compile | Fabric |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"])
+        for (stage, host), rec in scans.items():
+            values = dict(re.findall(r"^assessment=([\w-]+) result=([A-Z_]+) ", rec["text"], re.M))
+            if rec["result"] != "ASSESSED":
+                values = {}
+            keys = ("source-build", "rpm-build", "sif-assembly", "direct-runtime", "python-ca", "mpi-compile", "libfabric")
+            row = [stage[7:], host] + [values.get(k, "UNKNOWN") for k in keys]
+            lines.append("| " + " | ".join(row) + " |")
+            if latest[stage] is not rec:
+                detail.extend(["", "## {} on {}".format(stage, host), "", "Log  " + str(rec["path"]), ""])
+                detail.extend("    " + x for x in rec["text"].splitlines() if x.startswith("assessment"))
+    if "packages" in latest:
+        lines.extend(["", first(r"^(latest_visible_rpm=.*)$", latest["packages"]["text"],
+                                "Repository candidate unknown. See the package inventory log.")])
     login = latest.get("login")
     if login and login["result"] == "PASS":
         lines.extend(["", "Login passed on this image. Both runtimes kept the host UID, changed namespaces and returned the writable bind."])
@@ -865,18 +1616,20 @@ def summarize(work, image, selected):
         lines.extend(["", "No matching records found. Check WORK and the image settings."])
     lines.extend(["", "FIPS evidence covers recorded host flags and probe processes only. Formal approval requires site review.",
                   "A pass applies only to the tested workload. Inspect version, helper and policy differences before recommending deployment."])
-    return lines, detail
+    return lines, detail, site_brief(latest, stamp, selected, research_sha)
 
 
 if __name__ == "__main__":
     if sys.argv[4:] == ["0"]:
         CORE = {"preflight", "build", "smoke", "mpi-1", "mpi-2"}
     work = Path(sys.argv[1])
-    lines, detail = summarize(work, sys.argv[2], sys.argv[3])
+    lines, detail, brief = summarize(work, sys.argv[2], sys.argv[3], os.environ.get("RESEARCH_SHA256", ""))
     out = Path(tempfile.mkdtemp(prefix="site-evidence.", dir=str(work))) / "summary.md"
     out.write_text("\n".join(lines + detail) + "\n")
+    out.with_name("brief.md").write_text("\n".join(brief) + "\n")
     print("\n".join(lines))
     print("\nPrivate site summary", out)
+    print("Private review draft", out.with_name("brief.md"))
 END_FILE
 cat > 'scripts/release.sh' <<'END_FILE'
 # shellcheck shell=bash
@@ -1308,7 +2061,7 @@ runtime_checks() {
     if [[ ${runtime_role:-user} == user && ${OVERLAY_MODE:-auto} == driver ]] && ! command -v fuse-overlayfs; then
         echo "Load fuse-overlayfs to use OVERLAY_MODE=driver"; bad=1
     fi
-    (( bad == 0 )) || die "Runtime prerequisites missing on $(hostname). Check site policy and modules."
+    (( bad == 0 )) || die "Runtime prerequisites missing on $(uname -n). Check site policy and modules."
 }
 
 verify_install() {
@@ -1586,6 +2339,7 @@ container_test() {
         opts+=(--cleanenv)
     else
         sha256sum -c "$WORK/mpi.sha256"
+        export APPTAINERENV_AP_MPI_TIMING=${AP_MPI_TIMING:-0}
         printf 'UCX_TLS=%s\n' "${UCX_TLS:-default}"
         opts+=(--bind "$WORK/mpi:/mpi:ro")
         if [[ $kind != external && -z ${MPI_BINDS:-}${MPI_LIBDIRS:-} ]]; then
@@ -1699,9 +2453,8 @@ mpi_build() {
     ldd "$WORK/mpi/proof" || echo "Check whether the MPI application is statically linked."
 }
 
-mpi_run() {
-    local nodes=$1 output sha
-    local -a launcher
+mpi_launcher() {
+    local nodes=$1
     if [[ -n ${MPI_LAUNCHER:-} ]]; then
         # A site wrapper executable can handle more elaborate launch options.
         read -r -a launcher <<< "$MPI_LAUNCHER"
@@ -1713,6 +2466,32 @@ mpi_run() {
     else
         die "Use a compute allocation or explicitly set MPI_LAUNCHER for a lab."
     fi
+}
+
+mpi_timing_check() {
+    [[ $(grep -c 'MPI_TIMING=PASS ' "$1") == 1 ]] ||
+        die "Expected one timing record. Recompile with ./check mpi-build and verify rank environment propagation."
+}
+
+mpi_native() {
+    local nodes=$1 output
+    local -a launcher
+    mpi_launcher "$nodes"
+    sha256sum -c "$WORK/mpi.sha256"
+    output=$(mktemp "$WORK/mpi-native.XXXXXXXX")
+    printf 'Native baseline %s\n' "$output"
+    export AP_MPI_TIMING=1
+    "${launcher[@]}" "$WORK/mpi/proof" "$nodes" @native 2>&1 | tee "$output"
+    grep -Fq "MPI_RESULT=PASS expected_nodes=$nodes actual_nodes=$nodes " "$output" ||
+        die "Native MPI failed or used the wrong placement."
+    mpi_timing_check "$output"
+    sha256sum -c "$WORK/mpi.sha256"
+}
+
+mpi_run() {
+    local nodes=$1 output sha
+    local -a launcher
+    mpi_launcher "$nodes"
     [[ -r $WORK/mpi.sha256 ]] || die "Run ./check mpi-build with the matching MPI module."
     printf 'Launcher: '; printf '%q ' "${launcher[@]}"; echo
     output=$(mktemp "$WORK/mpi-result.XXXXXXXX")
@@ -1724,6 +2503,7 @@ mpi_run() {
         die "No successful MPI collective with the requested placement."
     [[ $(grep -c 'Writable bind round trip passed' "$output") == 2 ]] ||
         die "Did not receive both container completion records."
+    if [[ ${AP_MPI_TIMING:-0} == 1 ]]; then mpi_timing_check "$output"; fi
 }
 END_FILE
 cat > 'scripts/compare.sh' <<'END_FILE'
@@ -1959,7 +2739,7 @@ site_cases() {
 }
 
 compare_runtimes() {
-    local nodes=$1 comparison summary failed=0 total=0 missing added policy_status helpers
+    local nodes=$1 comparison summary failed=0 total=0 missing added policy_status helpers native_result=UNTESTED
     local LC_ALL=C
     export LC_ALL
     check_system
@@ -2017,7 +2797,14 @@ compare_runtimes() {
     if [[ ${RUN_PYTHON:-0} == 1 ]]; then
         IMAGE=$PYTHON_IMAGE IMAGE_MANIFEST=$PYTHON_MANIFEST pair python container_test python
     fi
-    if ((nodes)); then pair "mpi-$nodes" mpi_run "$nodes"; fi
+    if ((nodes)); then
+        if [[ ${AP_MPI_TIMING:-0} == 1 ]]; then
+            run_probe native "$comparison/mpi-$nodes.native.log" mpi_native "$nodes"
+            native_result=$probe_result
+            if [[ $native_result != PASS ]]; then echo "Native MPI baseline failed. Review its log."; fi
+        fi
+        pair "mpi-$nodes" mpi_run "$nodes"
+    fi
     sha256sum -c "$comparison/images.sha256"
     if [[ -s $comparison/workloads.sha256 ]]; then sha256sum -c "$comparison/workloads.sha256"; fi
     check_system
@@ -2031,9 +2818,10 @@ compare_runtimes() {
         fi
         if ((nodes)); then
             local side
-            for side in system user; do
+            for side in native system user; do
+                [[ -f $comparison/mpi-$nodes.$side.log ]] || continue
                 printf 'MPI %s run\n\n' "$side"
-                grep 'MPI_RESULT=' "$comparison/mpi-$nodes.$side.log" | sed 's/^/    /' || echo '    No collective result'
+                grep -E 'MPI_(RESULT=|TIMING=|LIBRARY |MAPPED )' "$comparison/mpi-$nodes.$side.log" | sed 's/^/    /' || echo '    No collective result'
                 echo
             done
         fi
@@ -2043,6 +2831,9 @@ compare_runtimes() {
         printf 'Only the rows above were exercised. Other capabilities and formal FIPS approval remain unverified.\n'
     } | tee -a "$summary"
     if ((missing)); then echo 'REVIEW system-only CLI features'; cat "$comparison/system-only.txt"; fi
+    if ((nodes)) && [[ ${AP_MPI_TIMING:-0} == 1 && $native_result != PASS ]]; then
+        die "The requested native MPI baseline failed. Review $comparison/mpi-$nodes.native.log."
+    fi
     ((failed == 0)) || die "$failed paired checks failed. Review the two logs for each failing row."
 }
 END_FILE
@@ -2131,6 +2922,99 @@ cat > 'src/mpi.c' <<'END_FILE'
 #include <string.h>
 #include <unistd.h>
 
+// Report only a bounded MPI version and selected shared library basenames.
+// Neither a mapping nor a provider name identifies the actual data path.
+static void report_libraries(int rank) {
+#if MPI_VERSION >= 3
+    char version[MPI_MAX_LIBRARY_VERSION_STRING];
+    int len;
+    MPI_Get_library_version(version, &len);
+    version[strcspn(version, "\r\n")] = '\0';
+    printf("MPI_LIBRARY rank=%d version=%.160s\n", rank, version);
+#else
+    printf("MPI_LIBRARY rank=%d version=unavailable\n", rank);
+#endif
+    const char *mapped = "unavailable";
+#ifdef __linux__
+    static const char *prefixes[] = {
+        "libmpi", "libmpich", "libpmi", "libpals", "libopen-pal", "libopen-rte",
+        "libfabric", "libcxi", "libibverbs", "librdmacm", "libmlx", "libxpmem",
+        "libucp", "libucs", "libuct", "libucm", "mca_btl_", "mca_mtl_", "mca_pml_"
+    };
+    char line[8192], list[768] = ",";
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (maps) {
+        while (fgets(line, sizeof line, maps)) {
+            char *name = strrchr(line, '/');
+            if (!name) continue;
+            name++;
+            name[strcspn(name, " \t\r\n")] = '\0';
+            if (!strstr(name, ".so") || strlen(name) > 100) continue;
+            int selected = strstr(name, "-fi.so") != NULL;
+            for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++)
+                if (!strncmp(name, prefixes[i], strlen(prefixes[i]))) selected = 1;
+            if (!selected) continue;
+            char token[104];
+            snprintf(token, sizeof token, ",%s,", name);
+            if (!strstr(list, token) && strlen(list) + strlen(token) <= sizeof list)
+                strcat(list, token + 1);
+        }
+        fclose(maps);
+        list[strlen(list) - 1] = '\0';
+        mapped = list[0] ? list + 1 : "none";
+    }
+#endif
+    printf("MPI_MAPPED rank=%d libraries=%s\n", rank, mapped);
+}
+
+// One message and its echo at a time. Rank zero uses its own clock;
+// host clocks need not be synchronized.
+static double ping_pong(int rank, unsigned char *buffer, int bytes, int warmup,
+                        int rounds, int *ok) {
+    double start = 0;
+    memset(buffer, rank ? 0 : 0x5a, bytes);
+    for (int i = -warmup; i < rounds; i++) {
+        if (i == 0) {
+            MPI_Barrier(MPI_COMM_WORLD);
+            start = MPI_Wtime();
+        }
+        if (!rank) {
+            buffer[0] = (unsigned char)i;
+            MPI_Send(buffer, bytes, MPI_BYTE, 1, 21, MPI_COMM_WORLD);
+            MPI_Recv(buffer, bytes, MPI_BYTE, 1, 22, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        } else {
+            MPI_Recv(buffer, bytes, MPI_BYTE, 0, 21, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            MPI_Send(buffer, bytes, MPI_BYTE, 0, 22, MPI_COMM_WORLD);
+        }
+        if (buffer[0] != (unsigned char)i) *ok = 0;
+    }
+    double elapsed = MPI_Wtime() - start;
+    for (int i = 1; i < bytes; i++)
+        if (buffer[i] != 0x5a) *ok = 0;
+    return elapsed;
+}
+
+static int measure(int rank) {
+    enum { small = 8, large = 1024 * 1024, short_count = 1000, long_count = 32 };
+    unsigned char *buffer = malloc(large);
+    int ok = buffer != NULL, both;
+    MPI_Allreduce(&ok, &both, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if (both) {
+        double a = ping_pong(rank, buffer, small, 32, short_count, &ok);
+        double b = ping_pong(rank, buffer, large, 4, long_count, &ok);
+        if (!rank && (a <= 0 || b <= 0)) ok = 0;
+        MPI_Allreduce(&ok, &both, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        report_libraries(rank);
+        if (!rank && both)
+            printf("MPI_TIMING=PASS latency_us=%.6f throughput_mib_s=%.3f "
+                   "latency_bytes=%d bulk_bytes=%d latency_iterations=%d bulk_iterations=%d\n",
+                   a * 1e6 / (2 * short_count), 2.0 * long_count * large / (1024 * 1024 * b),
+                   small, large, short_count, long_count);
+    }
+    free(buffer);
+    return both;
+}
+
 int main(int argc, char **argv) {
     int rank, size, sum, received, ok, all_ok;
     char host[256] = {0}, hosts[2][256] = {{0}};
@@ -2144,7 +3028,9 @@ int main(int argc, char **argv) {
         return 2;
     }
     host[strcspn(host, ".")] = '\0';
-    int host_matches = !strcmp(host, argv[2]);
+    int host_matches = !strcmp(argv[2], "@native") || !strcmp(host, argv[2]);
+    const char *setting = getenv("AP_MPI_TIMING");
+    int timing = setting && !strcmp(setting, "1");
     MPI_Init(&argc, &argv);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -2160,12 +3046,19 @@ int main(int argc, char **argv) {
     MPI_Allgather(host, sizeof host, MPI_CHAR, hosts, sizeof host, MPI_CHAR, MPI_COMM_WORLD);
     int unique = 1 + (strcmp(hosts[0], hosts[1]) != 0);
     ok = (host_matches && getuid() != 0 && received == peer + 1 && sum == 3 && unique == expected);
-    MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    // Agree on timing before any rank enters the point-to-point loop.
+    int votes[2] = {ok, timing}, totals[2];
+    MPI_Allreduce(votes, totals, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    all_ok = totals[0] == 2;
     printf("rank=%d world=%d host=%s uid=%lu sent=%d received=%d\n",
            rank, size, host, (unsigned long)getuid(), value, received);
     if (!rank) {
         printf("MPI_RESULT=%s expected_nodes=%d actual_nodes=%d hosts=%s,%s sum=%d\n",
                all_ok ? "PASS" : "FAIL", expected, unique, hosts[0], hosts[1], sum);
+    }
+    if (totals[1] && (!all_ok || totals[1] != 2 || !measure(rank))) {
+        if (!rank) fprintf(stderr, "MPI_TIMING=FAIL check placement, environment and payload\n");
+        all_ok = 0;
     }
     MPI_Finalize();
     return all_ok ? 0 : 4;
@@ -2338,6 +3231,7 @@ cat > 'jobs/one.slurm' <<'END_FILE'
 set -eo pipefail
 cd "${SLURM_SUBMIT_DIR:?Submit this script from the kit directory}"
 if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+if [[ ${AP_CHECK_TASK:-} == research-one ]]; then exec ./check research 1; fi
 if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then
     ./check test 1
     exit
@@ -2356,6 +3250,7 @@ cat > 'jobs/one.pbs' <<'END_FILE'
 set -eo pipefail
 cd "${PBS_O_WORKDIR:?Submit this script from the kit directory}"
 if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+if [[ ${AP_CHECK_TASK:-} == research-one ]]; then exec ./check research 1; fi
 if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then
     ./check test 1
     exit
@@ -2377,6 +3272,7 @@ cat > 'jobs/two.slurm' <<'END_FILE'
 set -eo pipefail
 cd "${SLURM_SUBMIT_DIR:?Submit this script from the kit directory}"
 if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+if [[ ${AP_CHECK_TASK:-} == research-two ]]; then exec ./check research 2; fi
 if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then
     ./check test 2
     exit
@@ -2394,6 +3290,7 @@ cat > 'jobs/two.pbs' <<'END_FILE'
 set -eo pipefail
 cd "${PBS_O_WORKDIR:?Submit this script from the kit directory}"
 if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+if [[ ${AP_CHECK_TASK:-} == research-two ]]; then exec ./check research 2; fi
 if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then
     ./check test 2
     exit
@@ -2403,36 +3300,41 @@ fi
 END_FILE
 sha256sum -c <<'END_HASHES'
 2c5201fea5f7cba631fbaa53626f146b238d8686b96d3b0ae546cff6739e28d7  .gitignore
-2cd8f99a26533c9b636ff28564bfabaeece2bcd5c2c13fc9dbbeb4589b05ec4a  check
-39186d42584448731958c824520296cbdd5fbf8a4b6a031d3e2df73f6e9a614c  submit
-98db1e611b9b9be803b05596ecdcd4680f6c400fb487dcbfbb76b91913b154dc  site.example.sh
+5aa6ddf5bbaac713b118f1bb6f0245ff78be2016c3da46cc88598509e6682906  check
+7f6b3b39a205df231bd9273db192fa00724edfbdd601c576a27d6bf7bac17aab  submit
+e221568baaf035c1cec9d8e6ba159e6c24f4f37d56d98f589e1d7b7de3e7cbda  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
-e8b6dd77ba046540bd020408cad9f71aa4f7bc340356a9dfd39af8181a009ddb  scripts/rpm.sh
+39dd10ca55878dd4bcb763ad1ed594718317b5b4468daa832a85a15898c74c0b  scripts/assess.sh
+96e0ee14146f9f5a55691ea13e3896026462eb74d8f9c04606a997cfb9375735  scripts/packages.sh
+fd5a64598d869bd0219441cf73eb1434518efa0d46dbe5fce617a755c7b97bb2  scripts/research.sh
+9d03b06b64ac4281ebd7112783540c8616e08e746d2c7fc4c691da0aab5649b3  src/lj.in
+53b030e6a890b00b0b4fb51e1995da3bfd61759f1c55cf12619e6eb50ae10fe7  examples/research.def
+d5923bbe9ef5e786bbba3d750a40da25a3e9936c1d71c599f66507d00da8a747  scripts/rpm.sh
 fbe253d707428fbddb44992243b3ec70f04df9ba53c28abe317e68b730d14c44  scripts/installed.sh
-db37cb0b9b1ec84cad8909c60e1ada7887169b245461606d0a6a88c9d7a95b49  scripts/apptainer-site.spec
+5fef2254e5f730613eb0653c360c5ed1bf69cd10bee369797d379d8876410e86  scripts/apptainer-site.spec
 5c4527c2c5b6591bf8669a01d420682be7dac1ae4f96d9531dde97af6fe25de0  scripts/workloads.sh
-b0deccf9252b9f81a57bd40b20197a43e6e15ae9bf3154c4482ef16d7114cc10  scripts/compute.sh
+91683d967c939317a87846e42ad3b10586b4f48f7c78baaf71b41b1c036f24ed  scripts/compute.sh
 b49933023a5e899c7297c1f0c44dbef2198817900672cb9ca43b70564383855e  jobs/compute.slurm
 954aff0fed664e56a8e97bc524fd8c1ee65d7a3c4fb6fe0fd2eac8e389ed548d  jobs/compute.pbs
-96a257975652320beff71f92813136afc6b3bec49fc9bff5d1841ec135b3167e  src/status.py
+6b589ff7acfb02c7cdb558a5c1ded3811c64d9ed8ecaee5c62e49de5da836955  src/status.py
 b0fe86028c8a92a5969fb2776bd5f1504b57edf7f0cd81fdee782d1cf2f07be8  scripts/release.sh
 2a562d4bf0387c471a16fd58000a10d53fd0e54814301ce3802563cc7018bd89  scripts/build.sh
-b15928b4df1a8486f07a5a41fff5907b67f3bf1ebb6e4089f3f1e226d95f87b2  scripts/runtime.sh
+c253821a98a9f7e7aab7e629551b092af02160a78471d59ec5633d7a5f8818ad  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
-0b736d8199be0fb6ba0e28abc0faf9748296f775fd6fa179dafba403e70b1d36  scripts/mpi.sh
-5ec37b6a6587fbe081e4d48478f52188dbe199b51b24be14a1401aef6d785b64  scripts/compare.sh
+adc509a718afcac7f224b2c72182e7b336cd62e5cbadc780d933dd5a528b365b  scripts/mpi.sh
+f0b6533bb942932d642dcd03f45851b994d5b0981427d111f29c27989699ec36  scripts/compare.sh
 06456d7d40cebebaac45ede4202e5450d3393ac86daf859b99f88b818ee6ba63  scripts/report.sh
 cd870e5ba68966f2094ff1df7f989b6b1236ca9ee03779838b58d614bcf9bde0  src/fips.go
 22094967d020e0a1e6d8488389aa74a9d50350fb82831ca5f164635ba317123e  src/fips_redhat.go
-1f4ba500d8037fb7e7d228b44c600929d551a9a0d52f629f4abe0f4549837d6c  src/mpi.c
+5373cd6f7c3e070e473a8e8b68fed71820fe2ed8aa02dddd0aea26c1f5137d47  src/mpi.c
 f84157cbfa495f8f6f438dabf45450fd4e8cf1d068b12ead8cc4879cd9659a6c  src/pack_python.py
 b812686125014aa668a411d2aac2b56a2b3b24dc93c660e8ae3f52147159853a  src/python_check.py
 a7bdfcc69771b528df8264f3858ce694b7ea19af3818a1195d08f34c56b8f241  jobs/build.slurm
 06930f0fe6daf73f4cf15dd86be85ac3c98db3388c00b67f04858d846ec88fd1  jobs/build.pbs
-f5d59e83cd4fa7a1cbd1d4a307c37eae2f215f8af0ccefd5e4b9e4d4721776d3  jobs/one.slurm
-550908884a08f13a965f532051e7f21196f9df88754d7edf062c150cb2d0d5e7  jobs/one.pbs
-ace18f64a4ccd132bdc1fb05e94d6d870afe3f941492fb4db866380c21bbbc6f  jobs/two.slurm
-8e82f77b6d4a70be6d639c9895557f4fb29509c47de1afcbbfb8befbc159951d  jobs/two.pbs
+98ccdd8322ff2a5aa55fd5ab730fe255aa90c8bcb59c0cdcdfdc724f92a377b3  jobs/one.slurm
+7297642349ecb1c8888c600c8027f9aa05223a1c15055eef0dc764660920c598  jobs/one.pbs
+c91f1a9243e896d0d4161ef181612bef47edd2b5b44e6842941e9b4cb169e6fb  jobs/two.slurm
+107b73150d50e2284c4c751d9bfb8abced3b950b14aeec7571515320bc672c7d  jobs/two.pbs
 END_HASHES
 chmod 700 check submit scripts/report.sh jobs/*
 echo 'PASS setup'

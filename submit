@@ -3,13 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 usage() {
-    echo "Usage: ./submit [--dry-run] slurm|pbs local|one|two|both|images|python|feature [scheduler options...]"
+    echo "Usage: ./submit [--dry-run] slurm|pbs TASK [scheduler options...]"
+    echo "Tasks: assess, assess-build, local, one, two, both, images, python, feature, research-one, research-two, research-both"
     echo "both submits one and two, with an afterok dependency. local runs the full non-MPI comparison."
 }
 dry=0
 if [[ ${1:-} == --dry-run ]]; then dry=1; shift; fi
 if [[ ${1:-} == --help ]]; then usage; exit; fi
-[[ $# -ge 2 && $1 =~ ^(slurm|pbs)$ && $2 =~ ^(local|one|two|both|images|python|feature)$ ]] || { usage >&2; exit 2; }
+[[ $# -ge 2 && $1 =~ ^(slurm|pbs)$ && $2 =~ ^(assess|assess-build|local|one|two|both|images|python|feature|research-one|research-two|research-both)$ ]] || { usage >&2; exit 2; }
 scheduler=$1
 request=$2
 shift 2
@@ -17,17 +18,21 @@ extra=("$@")
 submit_job() {
     local task=$1 dependency=${2:-} file=$1 result
     local -a command
-    if [[ $task != one && $task != two ]]; then file=compute; fi
+    case $task in
+        research-*) file=${task#research-} ;;
+        one|two) ;;
+        *) file=compute ;;
+    esac
     if [[ $scheduler == slurm ]]; then
         command=(sbatch --parsable)
         if (( ${#extra[@]} )); then command+=("${extra[@]}"); fi
         if [[ -n $dependency ]]; then command+=("--dependency=afterok:$dependency" --kill-on-invalid-dep=yes); fi
-        if [[ $file == compute ]]; then command+=("--export=ALL,AP_CHECK_TASK=$task"); fi
+        if [[ $file == compute || $task == research-* ]]; then command+=("--export=ALL,AP_CHECK_TASK=$task"); fi
     else
         command=(qsub)
         if (( ${#extra[@]} )); then command+=("${extra[@]}"); fi
         if [[ -n $dependency ]]; then command+=(-W "depend=afterok:$dependency"); fi
-        if [[ $file == compute ]]; then command+=(-v "AP_CHECK_TASK=$task"); fi
+        if [[ $file == compute || $task == research-* ]]; then command+=(-v "AP_CHECK_TASK=$task"); fi
     fi
     command+=("jobs/$file.$scheduler")
     printf '%q ' "${command[@]}"; printf '\n'
@@ -45,6 +50,9 @@ submit_job() {
 if [[ $request == both ]]; then
     submit_job one
     submit_job two "$submitted"
+elif [[ $request == research-both ]]; then
+    submit_job research-one
+    submit_job research-two "$submitted"
 else
     submit_job "$request"
 fi

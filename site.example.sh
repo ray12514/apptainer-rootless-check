@@ -34,6 +34,20 @@ export JOBS=2
 # export MPI_LIBDIRS=/opt/mpi/lib:/opt/fabric/lib
 # export SRUN_MPI=pmix
 # export MPI_LAUNCHER="mpiexec -n 2"
+# Optional native and container timings after rebuilding the MPI probe.
+# export AP_MPI_TIMING=1
+
+# Separate approved application image. See RESEARCH.md for this site's MPI ABI.
+# export RESEARCH_SIF=/shared/images/lammps.sif
+# export RESEARCH_SHA256=replace_with_trusted_lowercase_sha256
+# export LAMMPS_BIN=/usr/bin/lmp
+# Optional host executable instead of the in-image LAMMPS.
+# export LAMMPS_HOST_BIN=/shared/apps/lammps/bin/lmp
+# export LAMMPS_HOST_SHA256=replace_with_trusted_lowercase_sha256
+# Optional check only on sites expecting this provider.
+# export RESEARCH_FI_INFO=/opt/fabric/bin/fi_info
+# export RESEARCH_FI_PROVIDER=cxi
+
 # To use your site's approved SIF instead of creating the minimal test image:
 # export SIF=/shared/images/site.sif
 # export SIF_SHA256=<trusted-lowercase-sha256>

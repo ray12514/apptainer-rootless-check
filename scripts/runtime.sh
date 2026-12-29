@@ -26,7 +26,7 @@ runtime_checks() {
     if [[ ${runtime_role:-user} == user && ${OVERLAY_MODE:-auto} == driver ]] && ! command -v fuse-overlayfs; then
         echo "Load fuse-overlayfs to use OVERLAY_MODE=driver"; bad=1
     fi
-    (( bad == 0 )) || die "Runtime prerequisites missing on $(hostname). Check site policy and modules."
+    (( bad == 0 )) || die "Runtime prerequisites missing on $(uname -n). Check site policy and modules."
 }
 
 verify_install() {
@@ -304,6 +304,7 @@ container_test() {
         opts+=(--cleanenv)
     else
         sha256sum -c "$WORK/mpi.sha256"
+        export APPTAINERENV_AP_MPI_TIMING=${AP_MPI_TIMING:-0}
         printf 'UCX_TLS=%s\n' "${UCX_TLS:-default}"
         opts+=(--bind "$WORK/mpi:/mpi:ro")
         if [[ $kind != external && -z ${MPI_BINDS:-}${MPI_LIBDIRS:-} ]]; then

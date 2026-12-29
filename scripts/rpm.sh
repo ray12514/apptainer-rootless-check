@@ -1,4 +1,31 @@
 # shellcheck shell=bash
+rpm_plan() (
+    local package=${1:-} expected=${2:-} manifest name arch
+    local -a builds
+    command -v rpm >/dev/null || die "Load the native RPM tools."
+    if [[ -z $package && -z $expected ]]; then
+        shopt -s nullglob
+        builds=("$WORK"/rpm.*/RPMS/*/apptainer-site-*.rpm)
+        [[ ${#builds[@]} == 1 ]] || die "Specify one binary RPM by absolute path and trusted SHA-256. See ADMIN.md."
+        package=${builds[0]}
+        manifest=${package%/RPMS/*}/packages.sha256
+        [[ -f $manifest ]] || die "No completed build audit. Check the RPM build log."
+        expected=$(awk -v file="$package" '$2==file {print $1}' "$manifest")
+    fi
+    [[ $package == /*.rpm && $package != *.src.rpm && $expected =~ ^[a-f0-9]{64}$ ]] ||
+        die "Specify an absolute binary RPM path and trusted lowercase SHA-256."
+    verify "$package" "$expected"
+    rpm -K "$package"
+    name=$(rpm -qp --qf '%{NAME}' "$package")
+    arch=$(rpm -qp --qf '%{ARCH}' "$package")
+    [[ $name == apptainer || $name == apptainer-site ]] || die "Expected an Apptainer RPM."
+    [[ $arch == "$(uname -m)" ]] || die "Expected a native binary RPM."
+    rpm -qp --qf 'planned_package=%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' "$package"
+    echo "Local transaction test only. No dependencies are downloaded and no package is installed."
+    rpm -U --test "$package" || die "Review missing dependencies, conflicts, policy or RPM database access with the administrator."
+    echo "Local RPM test passed. Publisher trust, site approval and actual workload tests remain separate."
+)
+
 build_rpm() {
     local cmd top
     for cmd in rpmbuild rpm rpm2cpio cpio gcc pkg-config; do

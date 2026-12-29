@@ -15,6 +15,9 @@ case ${1:-help} in
 ./check fips           Check the host and run just the Go FIPS probe
 ./check verify         Verify host, build prerequisites and reference Apptainer
 ./check can-build      Check source build tools and FIPS without a runtime or reference
+./check assess [login|build|compute]   Inspect readiness and show individual blockers
+./check packages [--refresh]           Compare installed and visible repository RPMs
+./check research 1|2   Run a two-rank LAMMPS test in an allocation
 ./check hello          Run a small cow greeting inside the user build's existing SIF
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
@@ -35,6 +38,7 @@ case ${1:-help} in
 ./check status         Latest results and a private site summary for the selected SIF
 ./check report         Full history, including earlier attempts and old images
 ./check rpm            Build and inspect a non-setuid evaluation RPM, no installation
+./check rpm-plan [PATH SHA256]   Check local RPM dependencies without installing
 ./check rpm-test       Verify a system RPM and exercise it as an ordinary user
 ./check stage-images   Download Rocky 9, AlmaLinux 9 and Ubuntu 24.04 inputs
 ./check matrix         Build and cross-run the staged inputs offline
@@ -44,6 +48,11 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
+    assess) [[ $# -le 2 && ${2:-auto} =~ ^(auto|login|build|compute)$ ]] || die "Usage: ./check assess [login|build|compute]" ;;
+    packages) [[ $# == 1 || ( $# == 2 && $2 == --refresh ) ]] || die "Usage: ./check packages [--refresh]" ;;
+    rpm-plan) [[ $# == 1 || $# == 3 ]] || die "Usage: ./check rpm-plan [absolute-path trusted-sha256]" ;;
+    research) [[ $# == 2 && $2 =~ ^[12]$ ]] || die "Usage: ./check research 1|2" ;;
+    research-rank) [[ $# == 6 && $2 =~ ^[12]$ && $3 =~ ^(system|user)$ ]] || die "Expected a research launcher command." ;;
     login|hello|fips|version|storage|linkage|status|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
     build) [[ $# == 1 || ( $# == 2 && $2 == --recover ) ]] || die "Usage: ./check build [--recover]" ;;
     seccomp|squashfuse|verify|test|host|preflight|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
@@ -105,6 +114,9 @@ source "$ROOT/scripts/compare.sh"
 source "$ROOT/scripts/rpm.sh"
 source "$ROOT/scripts/installed.sh"
 source "$ROOT/scripts/workloads.sh"
+source "$ROOT/scripts/assess.sh"
+source "$ROOT/scripts/packages.sh"
+source "$ROOT/scripts/research.sh"
 runtime_role=user
 
 if [[ $1 == status ]]; then
@@ -117,11 +129,16 @@ if [[ $1 == status ]]; then
 fi
 
 main() {
-    printf 'stage=%s host=%s uid=%s utc=%s\n' "$stage_name" "$(hostname)" "$UID" "$(date -u +%FT%TZ)"
+    printf 'stage=%s host=%s uid=%s utc=%s\n' "$stage_name" "$(uname -n)" "$UID" "$(date -u +%FT%TZ)"
     printf 'slurm_job=%s pbs_job=%s\n' "${SLURM_JOB_ID:-none}" "${PBS_JOBID:-none}"
     uname -srmo
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
+    case $1 in
+        assess) assess_host "$assessment_role"; return ;;
+        packages) package_inventory "${2:-}"; return ;;
+        rpm-plan) rpm_plan "${2:-}" "${3:-}"; return ;;
+    esac
     case $1 in
         host|verify|image|python-image|login|test|rank|storage) storage_info ;;
     esac
@@ -171,6 +188,8 @@ print(sys.version, ssl.OPENSSL_VERSION)'
         version) audit_install ;;
         rpm) build_rpm ;;
         rpm-test) installed_test ;;
+        research) research_run "$2" ;;
+        research-rank) shift; research_rank "$@" ;;
         stage-images) stage_images ;;
         matrix|python-build|feature) extra_workloads "$1" ;;
         can-build)
@@ -190,15 +209,25 @@ print(sys.version, ssl.OPENSSL_VERSION)'
                 APP=$SYSTEM_BIN
             fi
             container_test mpi "$2" "$4" ;;
-        mpi) mpi_run "${2:-}" ;;
+        mpi)
+            if [[ ${AP_MPI_TIMING:-0} == 1 ]]; then mpi_native "$2"; fi
+            mpi_run "${2:-}" ;;
     esac
 }
 stage_name=$1
+if [[ $1 == assess ]]; then
+    assessment_role=${2:-auto}
+    if [[ $assessment_role == auto ]]; then
+        assessment_role=login
+        if [[ -n ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]]; then assessment_role=compute; fi
+    fi
+    stage_name=assess-$assessment_role
+fi
 if [[ $1 == test && $# -gt 1 ]]; then
     [[ $# == 2 && $2 =~ ^[12]$ ]] || die "Usage: ./check test [1|2]"
     stage_name=test-$2
 fi
-if [[ $1 == mpi || $1 == rank ]]; then
+if [[ $1 == mpi || $1 == rank || $1 == research || $1 == research-rank ]]; then
     [[ ${2:-} =~ ^[12]$ ]] || die "Usage: ./check mpi 1|2"
     stage_name=$1-$2
 fi

@@ -230,7 +230,7 @@ site_cases() {
 }
 
 compare_runtimes() {
-    local nodes=$1 comparison summary failed=0 total=0 missing added policy_status helpers
+    local nodes=$1 comparison summary failed=0 total=0 missing added policy_status helpers native_result=UNTESTED
     local LC_ALL=C
     export LC_ALL
     check_system
@@ -288,7 +288,14 @@ compare_runtimes() {
     if [[ ${RUN_PYTHON:-0} == 1 ]]; then
         IMAGE=$PYTHON_IMAGE IMAGE_MANIFEST=$PYTHON_MANIFEST pair python container_test python
     fi
-    if ((nodes)); then pair "mpi-$nodes" mpi_run "$nodes"; fi
+    if ((nodes)); then
+        if [[ ${AP_MPI_TIMING:-0} == 1 ]]; then
+            run_probe native "$comparison/mpi-$nodes.native.log" mpi_native "$nodes"
+            native_result=$probe_result
+            if [[ $native_result != PASS ]]; then echo "Native MPI baseline failed. Review its log."; fi
+        fi
+        pair "mpi-$nodes" mpi_run "$nodes"
+    fi
     sha256sum -c "$comparison/images.sha256"
     if [[ -s $comparison/workloads.sha256 ]]; then sha256sum -c "$comparison/workloads.sha256"; fi
     check_system
@@ -302,9 +309,10 @@ compare_runtimes() {
         fi
         if ((nodes)); then
             local side
-            for side in system user; do
+            for side in native system user; do
+                [[ -f $comparison/mpi-$nodes.$side.log ]] || continue
                 printf 'MPI %s run\n\n' "$side"
-                grep 'MPI_RESULT=' "$comparison/mpi-$nodes.$side.log" | sed 's/^/    /' || echo '    No collective result'
+                grep -E 'MPI_(RESULT=|TIMING=|LIBRARY |MAPPED )' "$comparison/mpi-$nodes.$side.log" | sed 's/^/    /' || echo '    No collective result'
                 echo
             done
         fi
@@ -314,5 +322,8 @@ compare_runtimes() {
         printf 'Only the rows above were exercised. Other capabilities and formal FIPS approval remain unverified.\n'
     } | tee -a "$summary"
     if ((missing)); then echo 'REVIEW system-only CLI features'; cat "$comparison/system-only.txt"; fi
+    if ((nodes)) && [[ ${AP_MPI_TIMING:-0} == 1 && $native_result != PASS ]]; then
+        die "The requested native MPI baseline failed. Review $comparison/mpi-$nodes.native.log."
+    fi
     ((failed == 0)) || die "$failed paired checks failed. Review the two logs for each failing row."
 }

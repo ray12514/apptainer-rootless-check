@@ -4,6 +4,9 @@
 
 - [FLEET.md — prerequisites, first installation and who needs privileges](FLEET.md#what-requires-privileges)
 - [After a passing login — current results and automated compute jobs](FLEET.md#after-a-passing-login)
+- [ASSESS.md — which login, build and compute hosts are candidates](ASSESS.md)
+- [PACKAGES.md — compare installed and available RHEL or SUSE versions](PACKAGES.md)
+- [RESEARCH.md — Cray and other MPI profiles, Python bases, LAMMPS and fabric checks](RESEARCH.md)
 - [Rocky Linux, AlmaLinux, Ubuntu and Python builds](FLEET.md#typical-images-and-python)
 - [ADMIN.md — evaluate and test an RPM](ADMIN.md)
 
@@ -34,7 +37,7 @@ If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FI
 ## Prepare once
 
 1. Use the download block above on the target host. Optional flags for `./check fetch` include `--go` for Linux x86_64 Go, `--python` for the test wheels and `--squashfuse` for the helper source. Existing archives are checked and reused.
-2. Load the site Apptainer and build modules. Copy `site.example.sh` to `site.local.sh` and edit the module lines and paths for the cluster. Run `source ./site.local.sh` in Bash before manual commands. Batch jobs source this file themselves.
+2. Keep preloaded tools. Load modules for missing tools only. Copy `site.example.sh` to `site.local.sh` once and edit the module lines and paths for the cluster. Run `source ./site.local.sh` in Bash before manual commands. Batch jobs source this file themselves.
 3. The system reference defaults to `apptainer` on PATH. If necessary, set `SYSTEM_APPTAINER` to the absolute site binary. Keep the same module and path across nodes. Use a fresh private `WORK` per build, defaulting to `work/` under the kit. Keep the kit and `WORK` at the same absolute paths across nodes.
 4. Use an approved Go 1.26.10+ toolchain. Set `export USE_STAGED_GO=1` to select the staged Go. Default `REQUIRE_HOST_FIPS=1` stops if the host flag is missing or off. For a clearly labeled lab only, `REQUIRE_HOST_FIPS=0` leaves the module, provider and binary checks in place. A successful test is evidence for the tested configuration. Formal compliance requires separate review.
 5. Start with the site SquashFUSE module if available. If the helper is missing, run `./check squashfuse` on an approved build host before verification. This optional step [builds the helper privately](SITE.md#private-squashfuse-helper). You can also run it after an overlay failure and repeat `./check test` without rebuilding Apptainer.
@@ -45,6 +48,10 @@ If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FI
 
 | Step | What it establishes |
 | --- | --- |
+| `./check assess login`, `./check assess build`, `./check assess compute` | Checks individual prerequisites. The build role also compiles probes. Read each row in `./check status`. |
+| `./check packages` | Identifies installed binaries, RPM owners and the latest visible native repository candidate using the local cache. |
+| `./check rpm`, `./check rpm-plan`, `./check rpm-test` | Build a separate RPM, test its local dependencies, then exercise an administrator-installed package. See [ADMIN.md](ADMIN.md). |
+| `./check research 1` or `./check research 2` | Runs the same approved LAMMPS image under the selected runtimes in a matching allocation. |
 | `./check fips` | Optional isolated check of the host and the Go crypto provider. It runs automatically during verification and build. |
 | `./check verify` | Checks the system executable, real user and mount namespace creation, access to FUSE, image tools, source hashes, C headers, and a compiled Go FIPS probe. Validates configured image hashes, workload paths and optional Python inputs. Records the system path, digest and build configuration. |
 | `./check build` | Builds from vendored sources with `--without-suid` under `$WORK/install`. Checks ownership, set-ID bits, absence of starter-suid, file capabilities if getcap is available, and Go metadata on the CLI and starter. |
@@ -55,7 +62,7 @@ If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FI
 | `./check hello` | Runs a cow greeting and checks your UID inside the existing SIF with your private installation. The optional OpenSSL image also runs the compiled Go probe inside the container. |
 | `./check login` | Uses the existing SIF for one smoke test per runtime. Verifies the UID, user and mount namespaces and a writable bind. No builds or scheduler calls. |
 | `./check test` | Runs the full local comparison. Creates a small local SIF if needed, inventories features, saves separate logs and explains the result. |
-| `./check status` | Displays latest evidence and creates a private site summary for the selected image. |
+| `./check status` | Writes a private [review draft and technical summary](FLEET.md#decision-record-for-each-site) for the selected image. |
 | `./check report` | Lists all attempted stages, including earlier failures and other images. |
 
 If the login host restricts compilation, use `./check host` there first. On an approved build host, follow [START-HERE.md](START-HERE.md#5-verify-and-build) to stop after image creation. The optional batch build jobs run verification, the build and the full local comparison together. Return to the login host for `./check login` if permitted.

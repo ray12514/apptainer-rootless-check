@@ -6,6 +6,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 FILES = """
 .gitignore check submit site.example.sh site-cases.example
+scripts/assess.sh scripts/packages.sh scripts/research.sh src/lj.in examples/research.def
 scripts/rpm.sh scripts/installed.sh scripts/apptainer-site.spec scripts/workloads.sh
 scripts/compute.sh jobs/compute.slurm jobs/compute.pbs src/status.py
 scripts/release.sh scripts/build.sh scripts/runtime.sh scripts/python.sh
@@ -28,7 +29,7 @@ set -euo pipefail
 umask 077
 mkdir apptainer-rootless-check
 cd apptainer-rootless-check
-mkdir scripts src jobs dist
+mkdir scripts src jobs dist examples
 """
 
 

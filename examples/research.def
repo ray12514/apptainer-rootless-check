@@ -1,0 +1,48 @@
+Bootstrap: localimage
+From: {{ base }}
+
+# Supply an approved local Python 3.10+ base and the kit's staged wheels.
+# Host MPI, fabric libraries and public CA files stay outside this image.
+%files
+    {{ wheels }}/pip-26.3.1-py3-none-any.whl /opt/site-wheels/pip-26.3.1-py3-none-any.whl
+    {{ wheels }}/idna-3.22-py3-none-any.whl /opt/site-wheels/idna-3.22-py3-none-any.whl
+
+%post
+    python3 -I -S - <<'PY'
+import hashlib
+from pathlib import Path
+import runpy
+import sys
+
+if sys.version_info < (3, 10):
+    raise SystemExit("Use a Python 3.10+ base image.")
+# Reserve file bind destinations for hosts without a writable overlay.
+Path("/proof").mkdir(exist_ok=True)
+for path in ("/proof/lj.in", "/proof/lmp", "/opt/site-ca.pem"):
+    Path(path).touch(exist_ok=False)
+wheels = Path("/opt/site-wheels")
+pip = wheels / "pip-26.3.1-py3-none-any.whl"
+idna = wheels / "idna-3.22-py3-none-any.whl"
+for wheel, expected in (
+    (pip, "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"),
+    (idna, "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"),
+):
+    if hashlib.sha256(wheel.read_bytes()).hexdigest() != expected:
+        raise SystemExit("Unexpected wheel digest for " + wheel.name)
+sys.path.insert(0, str(pip))
+sys.argv = ["pip", "--isolated", "--no-cache-dir", "--disable-pip-version-check",
+            "install", "--no-index", "--no-deps", "--only-binary=:all:",
+            "--target", "/opt/site-python", str(idna)]
+runpy.run_module("pip", run_name="__main__")
+PY
+
+%environment
+    export PYTHONPATH=/opt/site-python${PYTHONPATH:+:$PYTHONPATH}
+    if test -s /opt/site-ca.pem; then
+        export SSL_CERT_FILE=/opt/site-ca.pem
+        export REQUESTS_CA_BUNDLE=/opt/site-ca.pem
+        export PIP_CERT=/opt/site-ca.pem
+    fi
+
+%test
+    python3 -I -S -c 'import sys,ssl; sys.path.insert(0,"/opt/site-python"); import idna; assert idna.__file__.startswith("/opt/site-python/") and idna.encode("bücher.example")==b"xn--bcher-kva.example"; print(idna.__version__, ssl.OPENSSL_VERSION)'

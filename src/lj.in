@@ -1,0 +1,19 @@
+# Two MPI processes must share one world. A serial build must reject this grid.
+units lj
+atom_style atomic
+boundary p p p
+processors 2 1 1
+lattice fcc 0.85
+region cell block 0 6 0 4 0 4
+create_box 1 cell
+create_atoms 1 box
+mass 1 1.0
+pair_style lj/cut 2.5
+pair_coeff 1 1 1.0 1.0
+velocity all create 0.5 174391 loop all
+fix integrate all nve
+timestep 0.002
+thermo 10
+thermo_style custom step atoms temp pe ke etotal
+run 10
+print "AP_LJ_DONE step=$(step:%.0f) atoms=$(atoms:%.0f) energy=$(etotal:%.12g)"

@@ -35,6 +35,14 @@ The last command should print the system Apptainer path. If your site has no App
 
 ## 3 Check the host
 
+For a new site, run [the per-host assessment](ASSESS.md) first. The inventory can still identify missing tools on a restricted login node. A system Apptainer is optional for this step.
+
+```bash
+export WORKDIR && ./check assess login && ./check status
+```
+
+On a host where you plan to run containers, check the direct SIF path.
+
 ```bash
 ./check host
 ```

@@ -1,6 +1,37 @@
 # What the Linux rehearsal established
 
-**28–29 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
+**28–29 December 2026** · Linux x86_64 environments on Docker Desktop's Linux 6.12.76 VM
+
+## Enterprise Linux and SUSE package builds
+
+On 29 December we used separate clean [Red Hat UBI 9](https://developers.redhat.com/articles/ubi-faq) and [SUSE Linux Enterprise 15 SP7 base images](https://registry.suse.com/repositories/suse-sle15sp7). An administrator provisioned build tools from each base's own repositories. Each offline build ran as UID 1001 with zero effective capabilities, no network, no FUSE device and no previous Apptainer installation. The kernel did not expose the FIPS flag. These lab-only builds kept the Go probe and binary checks enabled with upstream Go 1.26.12. The results cannot establish a site's FIPS approval, vendor Go behavior, or policy on physical Cray nodes.
+
+Both targets used the same verified [Apptainer 1.6.1 source release](https://github.com/apptainer/apptainer/releases/tag/v1.6.1). The [site spec](scripts/apptainer-site.spec) builds a separate package under `/opt`. These are unsigned evaluation outputs. Their identifiers are included for traceability. The repository contains the build instructions and tests only.
+
+| Environment | Observed result | Follow-up |
+| --- | --- | --- |
+| UBI 9.9 | Built source and binary RPMs. The binary payload audit passed and the CLI reported non-setuid mode. | The local transaction test reported missing `squashfs-tools` and `squashfuse` on this minimal builder. |
+| AlmaLinux 9, separate EL environment | The same UBI-built binary passed `./check rpm-plan` with both helpers provisioned. The RPM database still showed no site package installed after the test. | See the separate installed package exercise below. |
+| SLES 15 SP7 | The first transaction check exposed a dependency naming difference. Rebuilt from clean sources using the SUSE package name `squashfs`. Both RPMs were created and the binary passed its payload and non-setuid checks. | With SUSE's `squashfs` installed the only remaining dependency error was `squashfuse`. No installation or SIF run on SLES. Check the approved site channels for the helper. |
+
+SHA-256 identifiers for the evaluated packages
+
+```text
+efe43a9fc5107f78956f8370c8726d4a9048727fe60e56af140f5df41e61e4eb  UBI9/apptainer-site-1.6.1-1.el9.x86_64.rpm
+656032c91bbcb7e0080ed2942b077150aba1d9a7411e0346e3b3931fb3e78626  UBI9/apptainer-site-1.6.1-1.el9.src.rpm
+15557795b9361382072d5a6e988567584de2ce20a01ee04393798af8e6e113d7  SLES15SP7/apptainer-site-1.6.1-1.x86_64.rpm
+c7f4757406a3f82d1c177b9c29a8c726db81ad8f9e9606ec3d3770fccb4da3fd  SLES15SP7/apptainer-site-1.6.1-1.src.rpm
+```
+
+The EL repository check on AlmaLinux 9 reported `apptainer-1.6.1-1.el9.x86_64` from EPEL. The refreshed SUSE BCI repository returned no match for `apptainer` or `squashfuse`. That limited repository supplied `squashfs-4.6.1-150300.3.3.1`. Run [the inventory](PACKAGES.md) on each site to check its actual configured channels, mirrors and custom versions.
+
+The SUSE assessment demonstrated the separation of concerns. The lab flagged compiling and building RPMs as `LAB_ONLY` while direct SIF execution was `BLOCKED`. With the default production host policy, the missing FIPS flag blocked readiness even after installing SquashFS. Neither assessment launched a production job.
+
+### MPI and application checks
+
+The [MPI program](src/mpi.c) ran with two local ranks under MPICH 4.0.2 on Linux. It verified the sum of 3, reported the linked MPI and mapped libraries, completed the latency and throughput checks and rejected a two-host request on a single host. Open MPI 5.0.10 on macOS also passed local correctness and timing checks. These measurements describe a local test environment.
+
+Separately, two local Linux MPI ranks ran [the LAMMPS input](src/lj.in) natively. The calculation completed ten steps with 384 atoms and reported energy `-6.07565873326`. Test fixtures covered dispatch, mismatched energy, digest changes, duplicate calculations and incorrect placement. The new LAMMPS container jobs, Python derivative SIF, site CA chain, fabric selection and actual cluster performance still need site validation.
 
 ## Clean AlmaLinux build and installed RPMs
 
