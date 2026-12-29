@@ -10,8 +10,7 @@ SQUASH_SHA=d7c324bd320c4e36de72b2b9db1d5c04c7c04ec57b03c29c7a4870e1ec58a018
 SECCOMP_VERSION=2.6.2
 SECCOMP_ARCHIVE=libseccomp-$SECCOMP_VERSION.tar.gz
 SECCOMP_SHA=6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42
-GPERF_ARCHIVE=gperf-3.3.tar.gz
-GPERF_SHA=fd87e0aba7e43ae054837afd6cd4db03a3f2693deb3619085e6ed9d8d9604ad8
+SECCOMP_TABLE_SHA=da6bbc583a1867fa101486a020c370bbe77397cae70c2ec738e3f5f52ae00f9e
 PIP_WHEEL=pip-26.3.1-py3-none-any.whl
 PIP_SHA=5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb
 PIP_URL=https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/$PIP_WHEEL
@@ -53,9 +52,7 @@ stage() {
             --go) fetch "https://dl.google.com/go/$GO_ARCHIVE" "$GO_SHA" ;;
             --seccomp)
                 fetch "https://github.com/seccomp/libseccomp/releases/download/v$SECCOMP_VERSION/$SECCOMP_ARCHIVE" "$SECCOMP_SHA"
-                if ! command -v gperf >/dev/null; then
-                    fetch "https://mirrors.kernel.org/gnu/gperf/$GPERF_ARCHIVE" "$GPERF_SHA"
-                fi ;;
+                ;;
             --squashfuse) fetch "https://github.com/vasi/squashfuse/archive/0.6.5/$SQUASH_ARCHIVE" "$SQUASH_SHA" ;;
             --python)
                 fetch "$PIP_URL" "$PIP_SHA"

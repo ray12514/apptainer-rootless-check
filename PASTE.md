@@ -242,8 +242,7 @@ SQUASH_SHA=d7c324bd320c4e36de72b2b9db1d5c04c7c04ec57b03c29c7a4870e1ec58a018
 SECCOMP_VERSION=2.6.2
 SECCOMP_ARCHIVE=libseccomp-$SECCOMP_VERSION.tar.gz
 SECCOMP_SHA=6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42
-GPERF_ARCHIVE=gperf-3.3.tar.gz
-GPERF_SHA=fd87e0aba7e43ae054837afd6cd4db03a3f2693deb3619085e6ed9d8d9604ad8
+SECCOMP_TABLE_SHA=da6bbc583a1867fa101486a020c370bbe77397cae70c2ec738e3f5f52ae00f9e
 PIP_WHEEL=pip-26.3.1-py3-none-any.whl
 PIP_SHA=5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb
 PIP_URL=https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/$PIP_WHEEL
@@ -285,9 +284,7 @@ stage() {
             --go) fetch "https://dl.google.com/go/$GO_ARCHIVE" "$GO_SHA" ;;
             --seccomp)
                 fetch "https://github.com/seccomp/libseccomp/releases/download/v$SECCOMP_VERSION/$SECCOMP_ARCHIVE" "$SECCOMP_SHA"
-                if ! command -v gperf >/dev/null; then
-                    fetch "https://mirrors.kernel.org/gnu/gperf/$GPERF_ARCHIVE" "$GPERF_SHA"
-                fi ;;
+                ;;
             --squashfuse) fetch "https://github.com/vasi/squashfuse/archive/0.6.5/$SQUASH_ARCHIVE" "$SQUASH_SHA" ;;
             --python)
                 fetch "$PIP_URL" "$PIP_SHA"
@@ -404,27 +401,20 @@ build_seccomp() {
     if [[ -e $dest ]]; then probe_seccomp; return; fi
     verify "$ROOT/dist/$SECCOMP_ARCHIVE" "$SECCOMP_SHA"
     tree=$(mktemp -d "$WORK/seccomp-source.XXXXXXXX")
-    if ! command -v gperf >/dev/null; then
-        [[ -f $ROOT/dist/$GPERF_ARCHIVE ]] || die "Run ./check fetch --seccomp on this host or load gperf."
-        verify "$ROOT/dist/$GPERF_ARCHIVE" "$GPERF_SHA"
-        tar -xzf "$ROOT/dist/$GPERF_ARCHIVE" -C "$tree"
-        (
-            cd "$tree/gperf-3.3" || exit
-            ./configure --prefix="$tree/tools"
-            make -C lib -j"$jobs"
-            make -C src -j"$jobs"
-        )
-        export PATH=$tree/gperf-3.3/src:$PATH
-    fi
-    gperf --version
     tar -xzf "$ROOT/dist/$SECCOMP_ARCHIVE" -C "$tree"
     (
         cd "$tree/libseccomp-$SECCOMP_VERSION" || exit
-        ./configure --prefix="$dest" --libdir="$dest/lib" --disable-shared --enable-static --with-pic
+        # The official release ships the generated syscall table. Configure
+        # requires a generator command regardless. Fail on any regeneration
+        # attempt and verify that we built the exact released table.
+        echo "Using the verified syscall table from the libseccomp release"
+        verify src/syscalls.perf.c "$SECCOMP_TABLE_SHA"
+        GPERF=/bin/false ./configure --prefix="$dest" --libdir="$dest/lib" --disable-shared --enable-static --with-pic
         make -C src -j"$jobs"
         make -C include DESTDIR="$tree/stage" install
         make -C src DESTDIR="$tree/stage" install
         make DESTDIR="$tree/stage" install-pkgconfDATA
+        verify src/syscalls.perf.c "$SECCOMP_TABLE_SHA"
     )
     mv -T "$tree/stage$dest" "$dest"
     sha256sum "$dest"/include/seccomp*.h "$dest/lib/libseccomp.a" "$dest/lib/pkgconfig/libseccomp.pc" > "$dest/files.sha256"
@@ -1408,8 +1398,8 @@ sha256sum -c <<'END_HASHES'
 34b95cb5c702b429c016e0e622edda22ac037dc164ebdea04aa3c2285fe6d43e  check
 ef2e15986c3b3a41685ac48fd42e89d472bca5c5d3edfbf01bc6e17d0176b16d  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
-1f9a418219564fd958167ab64e3eb65d93f8c75cb6db814a49714aa8d137355b  scripts/release.sh
-dfe41f49fe1c1d9338027019b2b89ec6b61770722d4ee683d250dd51296bfdbe  scripts/build.sh
+dd8f6bb6ac1e934c506b5d755edad278c10b7e917b25af4a6ede831d60eb74a8  scripts/release.sh
+795a317ed1ea2d7c6a11578773040b321144a936d1d7746c2ee267b5d2660dde  scripts/build.sh
 97fba7c51224f7e56d79b0e336eab3d392698175ed2dea97f0ab92514e95cf54  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
 ac56cfcbf961bf59d0629d2be89a1c4b3045bf181da2c389d53effc1e7fb9c9d  scripts/mpi.sh

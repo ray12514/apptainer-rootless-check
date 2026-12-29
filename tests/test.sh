@@ -17,16 +17,13 @@ for f in check scripts/*.sh jobs/* tests/*.sh site.example.sh; do bash -n "$f"; 
 ./check help >/dev/null
 expect_failure ./check invalid
 expect_failure ./check fetch --bad
-# The seccomp fallback needs gperf only when no system tool is available.
+# Even without gperf the release build must request only the two GitHub archives.
 (
-    fetch() { echo "${1##*/}"; }
+    fetch() { echo "$1"; }
     PATH=$WORK stage --seccomp > "$WORK/without-gperf"
-    ln -s /bin/sh "$WORK/gperf"
-    PATH=$WORK stage --seccomp > "$WORK/with-gperf"
 )
-printf '%s\n' "$ARCHIVE" "$SECCOMP_ARCHIVE" > "$WORK/expected"
-cmp "$WORK/expected" "$WORK/with-gperf"
-printf '%s\n' "$GPERF_ARCHIVE" >> "$WORK/expected"
+printf '%s\n' "https://github.com/apptainer/apptainer/releases/download/v$VERSION/$ARCHIVE" \
+    "https://github.com/seccomp/libseccomp/releases/download/v$SECCOMP_VERSION/$SECCOMP_ARCHIVE" > "$WORK/expected"
 cmp "$WORK/expected" "$WORK/without-gperf"
 (
     pkg-config() { return 1; }

@@ -105,27 +105,20 @@ build_seccomp() {
     if [[ -e $dest ]]; then probe_seccomp; return; fi
     verify "$ROOT/dist/$SECCOMP_ARCHIVE" "$SECCOMP_SHA"
     tree=$(mktemp -d "$WORK/seccomp-source.XXXXXXXX")
-    if ! command -v gperf >/dev/null; then
-        [[ -f $ROOT/dist/$GPERF_ARCHIVE ]] || die "Run ./check fetch --seccomp on this host or load gperf."
-        verify "$ROOT/dist/$GPERF_ARCHIVE" "$GPERF_SHA"
-        tar -xzf "$ROOT/dist/$GPERF_ARCHIVE" -C "$tree"
-        (
-            cd "$tree/gperf-3.3" || exit
-            ./configure --prefix="$tree/tools"
-            make -C lib -j"$jobs"
-            make -C src -j"$jobs"
-        )
-        export PATH=$tree/gperf-3.3/src:$PATH
-    fi
-    gperf --version
     tar -xzf "$ROOT/dist/$SECCOMP_ARCHIVE" -C "$tree"
     (
         cd "$tree/libseccomp-$SECCOMP_VERSION" || exit
-        ./configure --prefix="$dest" --libdir="$dest/lib" --disable-shared --enable-static --with-pic
+        # The official release ships the generated syscall table. Configure
+        # requires a generator command regardless. Fail on any regeneration
+        # attempt and verify that we built the exact released table.
+        echo "Using the verified syscall table from the libseccomp release"
+        verify src/syscalls.perf.c "$SECCOMP_TABLE_SHA"
+        GPERF=/bin/false ./configure --prefix="$dest" --libdir="$dest/lib" --disable-shared --enable-static --with-pic
         make -C src -j"$jobs"
         make -C include DESTDIR="$tree/stage" install
         make -C src DESTDIR="$tree/stage" install
         make DESTDIR="$tree/stage" install-pkgconfDATA
+        verify src/syscalls.perf.c "$SECCOMP_TABLE_SHA"
     )
     mv -T "$tree/stage$dest" "$dest"
     sha256sum "$dest"/include/seccomp*.h "$dest/lib/libseccomp.a" "$dest/lib/pkgconfig/libseccomp.pc" > "$dest/files.sha256"

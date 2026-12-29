@@ -103,7 +103,7 @@ Use `./check preflight` in place of `./check verify` and continue with `./check 
 
 The installed Apptainer can run without the C development headers needed for a new build. If the site provides `libseccomp-devel` or an equivalent module, load it and retry `./check verify`.
 
-If those files are unavailable and your site permits user builds, run this from your existing `apptainer-rootless-check` directory on the build host.
+If those files are unavailable and your site permits user builds, run this from your existing `apptainer-rootless-check` directory on the build host. **If a previous fetch stopped at `mirrors.kernel.org`, use this same block.** It reuses the verified archives and needs only GitHub for missing downloads. No separate `gperf` download is needed.
 
 ```bash
 git pull --ff-only &&
@@ -112,7 +112,7 @@ git pull --ff-only &&
 ./check verify
 ```
 
-Look for `PASS seccomp` and `PASS verify`. Resume [step 5](#5-verify-and-build) at `./check build`. No edits to `site.local.sh` are needed. The kit builds [private libseccomp](SITE.md#private-libseccomp) inside `WORK` and keeps seccomp support enabled. If `gperf` is missing, it also builds that tool using a C++ compiler.
+Look for `PASS seccomp` and `PASS verify`. Resume [step 5](#5-verify-and-build) at `./check build`. No edits to `site.local.sh` are needed. The kit builds [private libseccomp](SITE.md#private-libseccomp) inside `WORK` and keeps seccomp support enabled.
 
 ## Other ways to get the kit
 
