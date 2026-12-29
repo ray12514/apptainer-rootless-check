@@ -2,6 +2,14 @@
 
 **28–29 December 2026** · Linux x86_64 environments on Docker Desktop's Linux 6.12.76 VM
 
+## Prebuilt EPEL RPM in a private directory
+
+On 29 December the [signed EPEL 9 package](RPM-DISCOVERY.md#what-the-command-gets) was tested separately from the managed RPM tests. AlmaLinux 9.8 supplied RPM, GNU cpio, shell utilities and runtime libraries. UID 1001 ran offline with zero effective capabilities, no privilege elevation, and the outer lab configured for FUSE and nested user namespaces. The host FIPS flag was unavailable. The production command stopped at its policy check as expected.
+
+The [separate offline rehearsal](tests/epel9-lab.sh) verified the pinned key and RPM, RSA/SHA-256 signature and extracted file digests. The unmodified CLI reported `1.6.1-1.el9` and `APPTAINER_SUID_INSTALL=0`. It located the private starter, configuration and session directory and created a plain SIF. The package default failed with `exec /bin/sh failed: invalid argument`. A temporary FUSE overlay configuration ran the same SIF, preserved UID 1001, changed both namespace IDs and returned the writable bind challenge. The default remains a failure. This nested lab observation does not resolve a physical host's FIPS behavior or certify an upgrade.
+
+The [discovery tests](tests/rpm-discovery.sh) and [report tests](tests/discovery_record.py) use simulated trial data for rejection, comparison, standalone mode and historical attribution. They are separate from the signed package run.
+
 ## Standalone survey on enterprise Linux
 
 The [single paste](SURVEY.md#copy-this-block) ran in interactive Bash with simulated tool availability, an older compiler, a backported flag and a separate private work directory. The [same script](survey.sh) produced a private report as an ordinary user on clean AlmaLinux 8.10, Red Hat UBI 9.9 and SLES 15 SP7 images without Apptainer or Go. A separate AlmaLinux 9.8 trial observed executable `nodev` work storage and a `noexec` `/tmp`. No network access was available during these surveys.

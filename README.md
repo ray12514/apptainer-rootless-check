@@ -1,6 +1,8 @@
 # Can a regular user run the site's Apptainer workloads?
 
-**Already built Apptainer and passed the login test?** [FINISH.md → Resume on the login node](FINISH.md#1-resume-on-the-login-node) reuses the working installation, runs the Slurm comparisons and collects a private evidence folder. For PBS use [the PBS job sequence](FLEET.md#automated-compute-checks).
+**Passed `./finish login`?** [RPM-DISCOVERY.md → Resume after a passing login](RPM-DISCOVERY.md#resume-after-a-passing-login) tests the prebuilt RPM beside the site and private copies before compute. It uses your existing image, saves a private site record and stops. [Test the RPM first on a fresh host](RPM-DISCOVERY.md#test-the-rpm-first-on-another-system) needs no prior build.
+
+**Passed `./check login` only?** [FINISH.md → Resume on the login node](FINISH.md#1-resume-on-the-login-node) records the existing installation for comparison. For PBS use [the PBS job sequence](FLEET.md#automated-compute-checks).
 
 **First visit to a system? Open [SURVEY.md → Copy this block](SURVEY.md#copy-this-block).** Copy the one Bash block and paste it on the login node. It records what is installed, what the application team can supply and which host changes need site authority. Repeat unchanged in a compute allocation. No prior checkout or setup needed.
 

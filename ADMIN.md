@@ -4,6 +4,8 @@ A system installation is optional for the user build. The fleet decision is whet
 
 ## Start with the distribution package
 
+**Before any system transaction**, [test the signed prebuilt RPM under an ordinary account](RPM-DISCOVERY.md). Reuse the paired SIF or start on a fresh host with the package alone. Keep the private extraction results separate from the managed installation checks below.
+
 Start with [the host assessment](ASSESS.md) and [the native RPM inventory](PACKAGES.md). Run the following as a normal user in the kit checkout, preserving the local site settings. Record the binary selected by the site's environment even when no RPM owns it. The locally visible edition can differ from [upstream releases](https://github.com/apptainer/apptainer/releases).
 
 ```bash

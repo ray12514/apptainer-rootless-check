@@ -69,6 +69,8 @@ Use `./check preflight` for a combined build and runtime check on a host intende
 
 ## After a passing login
 
+**Include the distribution package in discovery.** After `./finish login`, [try the signed RPM in a private directory](RPM-DISCOVERY.md#resume-after-a-passing-login) on the same SIF. Review that result before compute. The separate [RPM-only path](RPM-DISCOVERY.md#test-the-rpm-first-on-another-system) can run before any source build.
+
 **Slurm shortcut.** Follow [FINISH.md](FINISH.md) to run a separate trial with pinned inputs, one-node and two-node jobs and a private evidence folder. The steps below remain available for PBS and for individual checks.
 
 Keep the current installation and image. On EL9 preserve the settings used for the successful run, including `PROOF_OPENSSL=1` and `PROOF_GCC=1` if selected. For SUSE start a fresh evaluation with the approved local toolchain and leave the EL9-specific image options unset. With no jobs pending, run the following from the existing clone.

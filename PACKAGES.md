@@ -1,5 +1,7 @@
 # Which Apptainer can this host see?
 
+**To actually run a downloaded RPM**, use [RPM-DISCOVERY.md](RPM-DISCOVERY.md). On EL9 x86_64 this can fetch the signed Fedora EPEL comparator without DNF. A matching signed site package is also supported.
+
 Run the inventory under your normal account in the kit directory. Repeat on each relevant login, build and compute host. If a node lacks the package manager or metadata, collect the repository evidence on its matching administration or image-build host. Keep the node's own runtime and capability results separate.
 
 ## Check local metadata

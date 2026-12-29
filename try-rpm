@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1091
+# Standalone add-on so an existing finish trial stays pinned.
+set -eo pipefail
+umask 077
+cd "$(dirname "$0")"
+ROOT=$(pwd -P)
+die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
+usage() {
+    echo "Usage: ./try-rpm [standalone] epel9 [absolute-input-directory] | local /path/to/package.rpm trusted-sha256 | report"
+    echo "Read RPM-DISCOVERY.md. Omit standalone to reuse a paired trial. No system installation or jobs."
+}
+standalone=0
+if [[ ${1:-} == standalone ]]; then standalone=1; shift; fi
+mode=${1:-help}
+case $mode in
+    help|--help|-h) usage; exit ;;
+    epel9) [[ $# == 1 || ( $# == 2 && $2 == /* ) ]] || die "Use epel9 or epel9 /input/directory." ;;
+    local) [[ $# == 3 && $2 == /*.rpm && $3 =~ ^[0-9a-f]{64}$ ]] || die "Supply an absolute RPM path and trusted SHA-256." ;;
+    report) [[ $# == 1 ]] || die "Unexpected arguments." ;;
+    *) usage >&2; exit 2 ;;
+esac
+[[ $(uname -s) == Linux && $UID == "$EUID" && $UID != 0 ]] || die "Use an ordinary Linux account."
+if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+set -euo pipefail
+umask 077
+export LC_ALL=C GOTOOLCHAIN=local GOWORK=off GOPROXY=off
+WORK=${WORK:-$ROOT/work}
+if [[ $standalone == 1 && $mode != report && $WORK == /* && ! -e $WORK ]]; then mkdir -p "$WORK"; fi
+[[ $WORK == /* && -d $WORK && -O $WORK ]] || die "Locate the WORK used for ./finish login."
+WORK=$(cd "$WORK" && pwd -P)
+[[ $WORK =~ ^/[a-zA-Z0-9_./+-]+$ && $(stat -c %a "$WORK") =~ ^[02]?700$ ]] || die "Expected a private WORK."
+if [[ $standalone == 1 ]]; then
+    trial=$WORK
+else
+    [[ -f $WORK/finish.current && ! -L $WORK/finish.current ]] || die "Use the passing login WORK, or see standalone in RPM-DISCOVERY.md."
+    trial=$(<"$WORK/finish.current")
+    [[ ${trial%/*} == "$WORK" && ${trial##*/} =~ ^finish\.[a-zA-Z0-9]{8}$ && -d $trial && -O $trial && ! -L $trial &&
+        $(stat -c %a "$trial") =~ ^[02]?700$ && -f $trial/ready ]] || die "Expected the current passing login trial."
+    if ! grep -Fxq "WORK=$WORK" "$trial/profile.txt" || ! grep -qx 'COMPARE_SYSTEM=1' "$trial/profile.txt" ||
+        ! grep -qx 'REQUIRE_HOST_FIPS=1' "$trial/profile.txt"; then die "Expected a paired FIPS-required trial."; fi
+fi
+type -P python3 >/dev/null || die "Load Python 3 for the private report."
+pointer=$trial/rpm-discovery.current
+render() {
+    python3 -I -S discovery/record.py "$WORK" "$trial" "$attempt"
+    (cd "$attempt" && sha256sum site-record.md > report.sha256)
+    if [[ $mode == report ]]; then cat "$attempt/site-record.md"
+    else sed -n '/^## Independent RPM observation/,$p' "$attempt/site-record.md"; fi
+}
+if [[ $mode == report ]]; then
+    [[ -f $pointer && ! -L $pointer ]] || die "No RPM attempt in this trial."
+    name=$(<"$pointer")
+    [[ $name =~ ^rpm-discovery\.[a-zA-Z0-9]{8}$ ]] || die "Unexpected attempt name."
+    attempt=$trial/$name
+    [[ -d $attempt && -O $attempt && ! -L $attempt ]] || die "Missing attempt."
+    (cd "$attempt" && sha256sum --quiet -c evidence.sha256)
+    render
+    exit
+fi
+[[ ${REQUIRE_HOST_FIPS:-1} == 1 ]] || die "This test requires host FIPS mode."
+export REQUIRE_HOST_FIPS=1 WORK
+source scripts/release.sh
+source scripts/build.sh
+source scripts/runtime.sh
+source scripts/compare.sh
+source scripts/rpm.sh
+source discovery/rpm.sh
+attempt=$(mktemp -d "$trial/rpm-discovery.XXXXXXXX")
+echo "Private evidence $attempt"
+outcome=BLOCKED
+detail="Checking the pinned login and host."
+finalize() {
+    local rc=$?
+    trap - EXIT
+    fact outcome "$outcome"
+    fact detail "$detail"
+    fact end_utc "$(date -u +%FT%TZ)"
+    (cd "$attempt" && shopt -s nullglob && sha256sum findings.tsv ./*.log ./*.txt ./*payload.sha256 ./*proof.sha256 > evidence.sha256)
+    printf '%s\n' "${attempt##*/}" > "$attempt/current"
+    mv -T "$attempt/current" "$pointer"
+    render
+    echo "Stop here for RPM review. No jobs submitted."
+    exit "$rc"
+}
+trap finalize EXIT
+fact start_utc "$(date -u +%FT%TZ)"
+fact standalone "$standalone"
+fact host "$(uname -n)"
+fact uid "$UID"
+arch=$(uname -m)
+fact arch "$arch"
+os_id=$( . /etc/os-release; echo "$ID" )
+os_version=$( . /etc/os-release; echo "$VERSION_ID" )
+os_major=${os_version%%.*}
+fact os "$os_id $os_version"
+fact host_fips "$(cat /proc/sys/crypto/fips_enabled 2>/dev/null || echo unknown)"
+inputs=(try-rpm discovery/rpm.sh discovery/record.py scripts/{build,release,runtime,compare,rpm}.sh)
+if [[ $standalone == 0 ]]; then inputs+=("$trial/profile.txt" "$trial/checksums.sha256" "$trial/setup.sha256"); fi
+sha256sum "${inputs[@]}" > "$attempt/inputs.txt"
+for tool in rpm rpmbuild rpm2cpio cpio dnf zypper curl go; do
+    fact "tool_$tool" "$(type -P "$tool" || echo absent)"
+done
+fact path_go "$(go version 2>/dev/null || echo unavailable)"
+pkg=$attempt/input.rpm
+prefix=$attempt/prefix
+input_dir=${2:-}
+input_rpm=${2:-}
+input_sha=${3:-}
+db=()
+if [[ $mode == epel9 ]]; then
+    db=(--dbpath "$attempt/keydb")
+    expected_pkg=$epel_sha
+    fact source "Fedora EPEL 9 stable $epel_name"
+else
+    expected_pkg=$input_sha
+    fact source "Local signed package, confirm site channel"
+fi
+# Record one independent result for each stage. Keep all log files on error.
+required() {
+    detail=$1
+    shift
+    probe "$@"
+    [[ $state == PASS ]] || die "$detail"
+}
+required "Host FIPS prerequisites failed. See policy.log." policy host_policy
+PREFIX=$WORK/install
+APP=$PREFIX/bin/apptainer
+STARTER=$PREFIX/libexec/apptainer/bin/starter
+if [[ $standalone == 0 ]]; then
+    # Read saved selections as data. Never source a trial file.
+    profile_item() { sed -n "s/^$1=//p" "$trial/profile.txt"; }
+    export PROOF_OPENSSL PROOF_GCC
+    PROOF_OPENSSL=$(profile_item PROOF_OPENSSL)
+    PROOF_GCC=$(profile_item PROOF_GCC)
+    SIF=$(profile_item SIF)
+    SIF_SHA256=$(profile_item SIF_SHA256)
+    suffix=''
+    if [[ $PROOF_OPENSSL == 1 ]]; then suffix=-openssl; fi
+    if [[ $PROOF_GCC == 1 ]]; then suffix=-openssl-gcc; fi
+    IMAGE=${SIF:-$WORK/proof$suffix.sif}
+    IMAGE_MANIFEST=$WORK/proof$suffix.sha256
+    primary=$(image_checksum)
+    [[ $(head -1 "$trial/checksums.sha256") == "$primary  $IMAGE" ]] || die "Saved image choice does not match login."
+    fact sif_sha256 "$primary"
+    required "Login pins or system selection changed. See pins.log." pins verify_inputs
+    check_system
+    fact system_sha256 "$(digest "$SYSTEM_BIN")"
+    fact private_sha256 "$(digest "$APP")"
+    fact system_version "$("$SYSTEM_BIN" version || echo unavailable)"
+    fact private_version "$("$APP" version || echo unavailable)"
+    fact host_rpm "$(rpm -qf "$SYSTEM_BIN" 2>/dev/null || echo unconfirmed)"
+    embedded_go system_go "$SYSTEM_BIN"
+    embedded_go private_go "$APP"
+fi
+detail="Need rpm, rpm2cpio and GNU cpio for private extraction."
+for tool in rpm rpm2cpio cpio; do type -P "$tool" >/dev/null || die "$detail"; done
+cpio --version | grep -F 'GNU cpio' >/dev/null || die "$detail"
+mkdir "$attempt/tmp"
+export TMPDIR=$attempt/tmp
+required "Check OS, HTTPS access and input digests in acquire.log." acquire acquire
+required "Signature not verified. See signature.log." signature check_signature
+required "Package identity or layout rejected. See inspect.log." inspect inspect_payload
+required "Cannot verify the extracted payload. See extracted.log." extracted extract_payload
+candidate=$prefix/bin/apptainer
+starter_path=$(awk '$2 ~ /\/bin\/starter$/ {print $2}' "$attempt/payload.sha256")
+candidate_starter=$prefix${starter_path#.}
+fact candidate_cli_sha256 "$(digest "$candidate")"
+fact candidate_starter_sha256 "$(digest "$candidate_starter")"
+embedded_go cli_go "$candidate"
+embedded_go starter_go "$candidate_starter"
+probe metadata metadata_check
+inspect_links > "$attempt/linkage.log" 2>&1
+if grep -F 'not found' "$attempt/linkage.log"; then echo "Review missing libraries in linkage.log."; fi
+required "RPM startup or private paths failed. See placement.log and linkage.log." placement check_placement
+comparison=PASS
+plain=''
+if [[ $standalone == 1 ]]; then
+    SIF=''
+    PROOF_OPENSSL=0
+    PROOF_GCC=0
+    IMAGE=$attempt/proof.sif
+    IMAGE_MANIFEST=$attempt/proof.sha256
+    required "Could not create a plain test SIF with this RPM. See assembly.log." assembly standalone_image
+    primary=$(image_checksum)
+    fact sif_sha256 "$primary"
+fi
+detail="Testing the selected SIF."
+compare_image launch "$primary"
+if [[ $standalone == 0 ]]; then
+    if [[ $IMAGE != "$WORK/proof.sif" && -f $WORK/proof.sif && -f $WORK/proof.sha256 ]]; then
+        # This is an independent retained control. The original login pins cover
+        # only the primary image. Require the plain fixture's own exact checksum.
+        saved=$(<"$WORK/proof.sha256")
+        sha=${saved%% *}
+        if [[ $sha =~ ^[0-9a-f]{64}$ && $saved == "$sha  $WORK/proof.sif" &&
+              $sha == "$(digest "$WORK/proof.sif")" && $sha != "$primary" ]]; then
+            plain=$sha
+            fact plain_sha256 "$plain"
+            SIF='' PROOF_OPENSSL=0 PROOF_GCC=0 IMAGE=$WORK/proof.sif IMAGE_MANIFEST=$WORK/proof.sha256 \
+                compare_image plain "$plain"
+        else
+            echo "Plain control could not be verified as distinct. Skipped."
+            fact plain_control REVIEW
+            comparison=REVIEW
+        fi
+    elif [[ $IMAGE != "$WORK/proof.sif" ]]; then
+        echo "No retained plain control and checksum. Plain image untested."
+    fi
+fi
+required "Input or extracted file changed. Discard runtime comparisons." unchanged verify_after
+sha256sum --quiet -c "$attempt/inputs.txt" || die "Trial or runner changed."
+outcome=$comparison
+if [[ $outcome == REVIEW ]]; then
+    detail="See individual rows. A failed default remains failed even if the FUSE retry passed."
+    exit 1
+fi
+detail="All attempted default launches passed. Untested images, managed installation and FIPS approval remain open."

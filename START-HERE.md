@@ -1,6 +1,6 @@
 # Build Apptainer directly on your HPC host
 
-**Returning after the cow greeting and a passing login test?** [Continue with FINISH.md](FINISH.md#1-resume-on-the-login-node) for Slurm using the existing proof image.
+**Already passed `./finish login`?** [Test the prebuilt RPM on that image](RPM-DISCOVERY.md#resume-after-a-passing-login) before compute. If you have only run `./check login`, first [record the paired login](FINISH.md#1-resume-on-the-login-node).
 
 **Just checking this system?** Use [SURVEY.md → Copy this block](SURVEY.md#copy-this-block) before downloading anything. See [UPGRADE.md](UPGRADE.md) to compare older installations and [PATCHES.md](PATCHES.md) for the evidence needed to confirm security fixes.
 
@@ -211,7 +211,7 @@ fi
 
 Check `selected-sif` and `selected_sif_sha256` against your passing login run. `PROOF_GCC=1` selects `proof-openssl-gcc.sif`. With `PROOF_GCC=0` the file is `proof-openssl.sif`. Keep this checkout and the same absolute `WORK` on shared storage. If you set a custom `WORK`, save that export in `site.local.sh` too. In later Bash sessions run `source ./site.local.sh` before manual checks. Both schedulers source it automatically.
 
-**You can stop here on the login host.** [Continue on compute](#continue-on-compute) when ready. See [temporary storage](SITE.md#temporary-storage) if you saw `nodev`.
+**Before compute**, [record the paired login](FINISH.md#1-resume-on-the-login-node) once, then [test the prebuilt RPM](RPM-DISCOVERY.md#resume-after-a-passing-login). See [temporary storage](SITE.md#temporary-storage) if you saw `nodev`.
 
 ## Continue on compute
 

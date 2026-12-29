@@ -1,5 +1,7 @@
 # Finish a Slurm site trial
 
+**Already saw `Login workload passed` from `./finish login`?** Keep the trial and [run the prebuilt RPM comparison](RPM-DISCOVERY.md#resume-after-a-passing-login) before scheduling jobs. Skip step 1.
+
 Use this page **after a successful login test**. Start in the same shared `apptainer-rootless-check` directory on that system. Keep the installed binaries, `work` directory, images and `site.local.sh`. The commands below never rebuild Apptainer, replace the proof SIF or install a system package.
 
 **Starting another system?** Use [SURVEY.md → Copy this block](SURVEY.md#copy-this-block) in its own terminal first. Then use a fresh checkout and private `WORK` on that system. Follow [START-HERE.md](START-HERE.md). Leave the EL9-only proof options unset on a new SUSE build. For PBS see [FLEET.md](FLEET.md#automated-compute-checks).
@@ -22,14 +24,17 @@ Look for **Login workload passed**. This checks the selected SIF, host, version,
 
 ### Two RPM reviews after a passing login
 
-**Keep the current trial.** If `Login workload passed` appeared, you can [continue at step 2](#2-stage-the-application-inputs). No pull, compiler switch, image rebuild or package installation is needed for these two findings.
+**Keep the current trial.** To evaluate the distribution RPM, follow [RPM-DISCOVERY.md → Resume after a passing login](RPM-DISCOVERY.md#resume-after-a-passing-login) now. The older console hint about `stage` and `submit` is for later workloads. Neither command tests a downloaded package.
 
 | Message | What the kit checked | What remains open |
 | --- | --- | --- |
 | `No native apptainer candidate confirmed in visible metadata` | Looked for an available `apptainer` package for this CPU architecture in cached repository data. The installed RPM database is separate. | Which version the enabled repositories can currently supply. The query did not download an RPM. |
 | `Review unrecognized cli compiler` in `rpm-fips-installed` | Read the Go build record in the installed Apptainer executable after matching its bytes against the local RPM database. | The kit recognizes specific Red Hat Go 1.26 and 1.27 profiles. A Red Hat Go 1.25 build stops this check before starter inspection. Its crypto configuration needs vendor or site evidence. |
 
-**Optional read-only comparison.** Paste from the checkout after a paired login. This uses the saved trial paths, checks the two executable hashes and reads their [embedded Go versions](https://go.dev/ref/mod#go-version-m). It starts no container and makes no repository request. Keep paths and package details private.
+<details>
+<summary>Optional offline inspection of the two existing Go versions</summary>
+
+The RPM comparison records these versions automatically. This separate read-only block uses the saved trial paths, checks the two executable hashes and reads their [embedded Go versions](https://go.dev/ref/mod#go-version-m). It starts no container and makes no repository request. Keep paths and package details private.
 
 ```bash
 (
@@ -62,7 +67,7 @@ Look for **Login workload passed**. This checks the selected SIF, host, version,
 
 Look for `reference_pin=matched` to associate the inspected RPM with the system side of the login test. `separate-evaluation` identifies a different package. The standalone `go version` reports the current toolchain. The other two lines describe how each executable was built. An older compiler need not still be installed. No compiler version alone establishes FIPS compliance.
 
-For later packaging work see [refresh the EL metadata](PACKAGES.md#check-for-newer-el-packages) and [inspect an RPM without installing it](RPM-FIPS.md). Where permitted, [`dnf download`](https://dnf-plugins-core.readthedocs.io/en/latest/download.html) can retrieve a package into a writable directory. The kit uses `rpm2cpio` and `cpio` to read an approved downloaded RPM. A system-wide installation is a separate administrator step.
+</details>
 
 ## 2 Stage the application inputs
 
@@ -101,6 +106,8 @@ sacctmgr -nP show user "$USER" format=DefaultAccount
 ```
 
 ## 4 Collect the evidence
+
+If you ran the prebuilt RPM comparison, `./try-rpm report` updates its private **site-record.md** with the trial receipts. The snapshots below cover the original trial. The separately extracted RPM runs only in discovery.
 
 Run this whenever you want to check progress and **again after all jobs finish**. Each call creates another private snapshot. No new jobs are submitted.
 
