@@ -20,6 +20,50 @@ Look for **Login workload passed**. This checks the selected SIF, host, version,
 - `REVIEW` beside packages or installed metadata can reflect a module outside the RPM database, limited repository access or a different crypto profile. Keep the evidence. Those findings do not prevent the login workload.
 - If the workload stops, skip to [step 4](#4-collect-the-evidence). Check the original `WORK` and [saved image settings](START-HERE.md#save-the-image-choice). Do not recreate the working SIF to fix a selection error.
 
+### Two RPM reviews after a passing login
+
+**Keep the current trial.** If `Login workload passed` appeared, you can [continue at step 2](#2-stage-the-application-inputs). No pull, compiler switch, image rebuild or package installation is needed for these two findings.
+
+| Message | What the kit checked | What remains open |
+| --- | --- | --- |
+| `No native apptainer candidate confirmed in visible metadata` | Looked for an available `apptainer` package for this CPU architecture in cached repository data. The installed RPM database is separate. | Which version the enabled repositories can currently supply. The query did not download an RPM. |
+| `Review unrecognized cli compiler` in `rpm-fips-installed` | Read the Go build record in the installed Apptainer executable after matching its bytes against the local RPM database. | The kit recognizes specific Red Hat Go 1.26 and 1.27 profiles. A Red Hat Go 1.25 build stops this check before starter inspection. Its crypto configuration needs vendor or site evidence. |
+
+**Optional read-only comparison.** Paste from the checkout after a paired login. This uses the saved trial paths, checks the two executable hashes and reads their [embedded Go versions](https://go.dev/ref/mod#go-version-m). It starts no container and makes no repository request. Keep paths and package details private.
+
+```bash
+(
+    set -eo pipefail
+    if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+    w=$(cd "${WORK:-$PWD/work}" && pwd -P)
+    trial=$(cat "$w/finish.current")
+    export GOTOOLCHAIN=local GOWORK=off GOPROXY=off
+    echo "Go on the host today"
+    type -P go
+    go version
+    echo "Installed RPM selected at login"
+    grep -E '^(package_cli=installed |installed_package=|ERROR )' "$trial/login/installed-metadata.log" || :
+    for role in system private; do
+        if [[ $role == system ]]; then
+            cli=$(cut -d' ' -f3- "$w/system.sha256")
+        else
+            cli=$w/install/bin/apptainer
+        fi
+        row=$(sha256sum "$cli")
+        if grep -Fxq -- "$row" "$trial/checksums.sha256"; then
+            echo "Go used to build the $role Apptainer CLI"
+            go version -m "$cli" | sed -n '1p'
+        else
+            echo "REVIEW  $role CLI differs from this trial"
+        fi
+    done
+)
+```
+
+Look for `reference_pin=matched` to associate the inspected RPM with the system side of the login test. `separate-evaluation` identifies a different package. The standalone `go version` reports the current toolchain. The other two lines describe how each executable was built. An older compiler need not still be installed. No compiler version alone establishes FIPS compliance.
+
+For later packaging work see [refresh the EL metadata](PACKAGES.md#check-for-newer-el-packages) and [inspect an RPM without installing it](RPM-FIPS.md). Where permitted, [`dnf download`](https://dnf-plugins-core.readthedocs.io/en/latest/download.html) can retrieve a package into a writable directory. The kit uses `rpm2cpio` and `cpio` to read an approved downloaded RPM. A system-wide installation is a separate administrator step.
+
 ## 2 Stage the application inputs
 
 On the connected host, if permitted, allow several GB for the distribution images. This gets the pinned Python wheels and stages Rocky Linux 9, AlmaLinux 9 and Ubuntu 24.04 from the [configured sources](FLEET.md#typical-images-and-python). The compute tests use local files. If a download fails, step 3 can still test MPI and the local image. Unavailable workload inputs are marked `UNSTAGED`.
