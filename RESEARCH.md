@@ -4,9 +4,13 @@ First run the [ordinary MPI tests](FLEET.md#automated-compute-checks). They esta
 
 ## Pick the site profile
 
+Start with a working native job and its existing modules or preloaded environment. An application manager with a [writable managed prefix](SITE.md#who-can-provide-a-missing-dependency) can install Python, LAMMPS, [Open MPI](https://docs.open-mpi.org/en/v5.0.x/installing-open-mpi/quickstart.html#building-from-source) and [libfabric with compatible userspace providers](https://github.com/ofiwg/libfabric/blob/main/README.md#configure-options) without host root. Use the MPI and transport combination supported for the target workload. A site using a vendor stack can keep it in place.
+
+The platform team manages kernel drivers, device permissions, scheduler services and fabric access. For example, on Slingshot the [CXI provider](https://ofiwg.github.io/libfabric/main/man/fi_cxi.7.html#authorization-keys) uses resources that a privileged job launcher can assign to an ordinary job. Installing a library or binding it into a SIF cannot grant that access. Test on the right compute node class inside an allocation.
+
 | Site | Image contents | Site settings |
 | --- | --- | --- |
-| Cray on SLES or EL | Approved Cray-compatible base with userspace and an MPI-enabled LAMMPS executable built for the site's supported MPI ABI, or a compatible base with the host executable bound below | Load the supported programming environment and MPI modules. Use `MPICC=cc` for the earlier MPI proof if that is the site wrapper. Obtain the site's launcher, process manager and matching Cray MPICH, XPMEM, fabric, provider and plugin paths. |
+| Cray on SLES or EL | Approved Cray-compatible base with userspace and an MPI-enabled LAMMPS executable built for the site's supported MPI ABI, or a compatible base with the host executable bound below | Use `MPICC=cc` for the earlier MPI proof if that is the site wrapper. Identify the launcher and process manager. Include Cray MPICH, XPMEM, fabric libraries and provider plugins where the selected stack needs them. |
 | Other HPC systems | Approved Rocky, AlmaLinux, Ubuntu or other base with the correct CPU architecture, loader and libraries | Use the matching site MPI implementation and launcher. Check the MPI family, ABI, PMI/PMIx version and fabric before replacing libraries. Preserve the site's supported UCX or OFI setup. |
 
 The [Apptainer MPI guide](https://apptainer.org/docs/user/main/mpi.html) describes both hybrid and host-bind models. An Open MPI executable cannot generally switch to Cray MPICH by changing the search path. The [ARCHER2 example](https://docs.archer2.ac.uk/user-guide/containers/) illustrates why the paths and support libraries depend on the machine. A single Apptainer release can support multiple site profiles. Record each profile's exact versions with the test result.
@@ -87,6 +91,8 @@ Compare results within the same job, placement and binding policy. The normal `M
 | `MPI_MAPPED` | Selected MPI and transport library basenames from [Linux process mappings](https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html) after the exchange, where available. Static linking or restricted procfs may leave no evidence here. |
 
 Rank zero measures elapsed time using [MPI_Wtime](https://docs.open-mpi.org/en/main/man-openmpi/man3/MPI_Wtime.3.html) after a barrier. This excludes process launch and SIF startup. Repeat runs under comparable load, record the spread and compare one-node and two-node results separately. A mapping shows library presence. A single ping-pong sample establishes neither peak throughput nor use of a particular interconnect.
+
+If the native baseline fails, check rank placement, the MPI wrapper and launcher, and the allocation's device access first. Paired mode still attempts both container runs. Wait for a successful native baseline before drawing performance conclusions. If native passes and only a container fails, compare its MPI identity, library paths, provider plugins and permitted binds with the working native job.
 
 ## Submit the calculation
 

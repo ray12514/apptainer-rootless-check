@@ -84,6 +84,7 @@ case ${1:-help} in
 ./check report         Full history, including earlier attempts and old images
 ./check rpm            Build and inspect a non-setuid evaluation RPM, no installation
 ./check rpm-plan [PATH SHA256]   Check local RPM dependencies without installing
+./check rpm-fips [installed|PATH SHA256]   Read CLI and starter crypto build records offline
 ./check rpm-test       Verify a system RPM and exercise it as an ordinary user
 ./check stage-images   Download Rocky 9, AlmaLinux 9 and Ubuntu 24.04 inputs
 ./check matrix         Build and cross-run the staged inputs offline
@@ -96,6 +97,8 @@ HELP
     assess) [[ $# -le 2 && ${2:-auto} =~ ^(auto|login|build|compute)$ ]] || die "Usage: ./check assess [login|build|compute]" ;;
     packages) [[ $# == 1 || ( $# == 2 && $2 == --refresh ) ]] || die "Usage: ./check packages [--refresh]" ;;
     rpm-plan) [[ $# == 1 || $# == 3 ]] || die "Usage: ./check rpm-plan [absolute-path trusted-sha256]" ;;
+    rpm-fips) [[ $# == 1 || ( $# == 2 && $2 == installed ) || ( $# == 3 && $2 == /*.rpm ) ]] ||
+                  die "Usage: ./check rpm-fips [installed|absolute-path trusted-sha256]" ;;
     research) [[ $# == 2 && $2 =~ ^[12]$ ]] || die "Usage: ./check research 1|2" ;;
     research-rank) [[ $# == 6 && $2 =~ ^[12]$ && $3 =~ ^(system|user)$ ]] || die "Expected a research launcher command." ;;
     login|hello|fips|version|storage|linkage|status|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
@@ -183,6 +186,7 @@ main() {
         assess) assess_host "$assessment_role"; return ;;
         packages) package_inventory "${2:-}"; return ;;
         rpm-plan) rpm_plan "${2:-}" "${3:-}"; return ;;
+        rpm-fips) rpm_fips "${2:-}" "${3:-}"; return ;;
     esac
     case $1 in
         host|verify|image|python-image|login|test|rank|storage) storage_info ;;
@@ -260,6 +264,7 @@ print(sys.version, ssl.OPENSSL_VERSION)'
     esac
 }
 stage_name=$1
+if [[ $1 == rpm-fips && ${2:-} == installed ]]; then stage_name=rpm-fips-installed; fi
 if [[ $1 == assess ]]; then
     assessment_role=${2:-auto}
     if [[ $assessment_role == auto ]]; then
@@ -425,6 +430,63 @@ assess_row() {
     printf 'assessment=%s result=%s note=%s\n' "$1" "$2" "$3"
 }
 
+assess_action() {
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$assessment/actions.tsv"
+    printf 'action=%s owner=%s note=%s\n' "$1" "$2" "$3"
+}
+
+# A blocked operation is not by itself evidence that host policy must change.
+assess_direct_runtime() {
+    local namespaces device helpers path ns_disabled=0
+    for path in /proc/sys/user/max_user_namespaces /proc/sys/user/max_mnt_namespaces \
+                /proc/sys/kernel/unprivileged_userns_clone; do
+        if [[ -r $path ]]; then
+            printf 'namespace_limit=%s value=%s\n' "${path##*/}" "$(<"$path")"
+            if [[ $(<"$path") == 0 ]]; then ns_disabled=1; fi
+        fi
+    done
+    assess_trial namespaces probe_namespaces
+    namespaces=$trial
+    if [[ $namespaces == ok ]]; then
+        assess_row namespaces OBSERVED "Created user and mount namespaces as this account."
+    elif grep -qx 'namespace_probe=missing-tool' "$assessment/namespaces.log"; then
+        assess_row namespaces REVIEW "Cannot measure namespaces without unshare."
+        assess_action namespaces USER_SPACE "Load util-linux with unshare and repeat this check."
+    else
+        assess_row namespaces BLOCKED "Namespace trial failed. Inspect namespaces.log."
+        if [[ $ns_disabled == 1 ]]; then
+            assess_action namespaces HOST_ADMIN "A namespace limit is zero. Only an authorized host operator can change that policy. Check another permitted node first."
+        else
+            assess_action namespaces SITE_REVIEW "Check allocation, quotas, unshare options and site restrictions before requesting a kernel policy change."
+        fi
+    fi
+    assess_trial fuse-device probe_fuse_device
+    device=$trial
+    if [[ $device == ok ]]; then
+        assess_row fuse-device OBSERVED "Opened /dev/fuse for the direct SIF path."
+    else
+        assess_row fuse-device BLOCKED "Cannot open /dev/fuse here. Inspect fuse-device.log."
+        if grep -qx 'fuse_device=absent' "$assessment/fuse-device.log"; then
+            assess_action fuse-device HOST_ADMIN "Use a node exposing /dev/fuse or ask the host operator to provision it for this node class."
+        else
+            assess_action fuse-device SITE_REVIEW "Check node access, device policy and group membership. A helper alone cannot grant device access."
+        fi
+    fi
+    assess_trial runtime probe_runtime_tools
+    helpers=$trial
+    if [[ $helpers == ok ]]; then
+        assess_row mount-helpers OBSERVED "Filesystem helper checks passed."
+    else
+        assess_row mount-helpers BLOCKED "See runtime.log for missing or unusable userspace helpers."
+        assess_action mount-helpers USER_SPACE "Load approved tools or build private SquashFUSE. Check fuse-overlayfs if the driver is requested."
+    fi
+    if [[ $namespaces == ok && $device == ok && $helpers == ok && $work_ok == ok && $gate != BLOCKED ]]; then
+        assess_row direct-runtime "$gate" "Test actual mounts and binds with a SIF."
+    else
+        assess_row direct-runtime BLOCKED "Review namespaces, fuse-device, mount-helpers, private-work and host-policy separately."
+    fi
+}
+
 # A conditional around a shell function suppresses errexit inside it. Run the
 # probe separately so intermediate failures (including bad digests) still stop it.
 assess_trial() {
@@ -477,6 +539,49 @@ assess_rpm_deps() {
     done
 }
 
+assess_go() {
+    local selected label loaded ref embedded loaded_version rc=0
+    loaded=$(type -P go || :)
+    selected=$loaded
+    label=PATH
+    if [[ -n $loaded ]]; then
+        loaded_version=$(GOTOOLCHAIN=local GOPROXY=off GOWORK=off "$loaded" version 2>/dev/null || echo unknown)
+        printf 'path_go=%s version=%s\n' "$loaded" "${loaded_version#go version }"
+    else echo "path_go=absent"; fi
+    if [[ ${USE_STAGED_GO:-0} == 1 ]]; then
+        label=staged
+        selected=$WORK/toolchain/bin/go
+        if [[ ! -x $selected ]]; then
+            assess_row go-compiler REVIEW "Staged Go selected. The build assessment verifies the archive and checks the actual compiler."
+            return
+        fi
+    fi
+    if [[ -z $selected ]]; then
+        assess_row go-compiler REVIEW "No Go on PATH. Existing runtimes can still execute without a compiler."
+        assess_action go-compiler USER_SPACE "For source builds load an approved Go >=1.26.10 module or select a managed prefix."
+        return
+    fi
+    local version
+    version=$(GOTOOLCHAIN=local GOWORK=off GOPROXY=off "$selected" version 2>/dev/null) || version=unavailable
+    printf 'selected_go=%s compiler=%s source_minimum=1.26.10\n' "$label" "${version#go version }"
+    go_version_floor "${version#go version }" || rc=$?
+    if [[ $rc == 1 ]]; then
+        old_compiler=1
+        assess_row go-compiler BLOCKED "Selected compiler is too old for the pinned source. Existing binaries have their own embedded toolchain."
+        assess_action go-compiler USER_SPACE "Load approved Go >=1.26.10 in the build environment and reassess. No OS upgrade implied."
+    elif [[ $rc == 2 ]]; then
+        assess_row go-compiler REVIEW "Unrecognized Go version. Check the selected executable."
+        assess_action go-compiler USER_SPACE "Check the Go module or managed compiler prefix."
+    else
+        assess_row go-compiler OBSERVED "Version meets the source minimum. The build probe checks cgo and the provider."
+    fi
+    ref=${SYSTEM_APPTAINER:-$(type -P apptainer || :)}
+    if [[ -n $ref && -f $ref ]]; then
+        embedded=$(GOTOOLCHAIN=local GOWORK=off GOPROXY=off "$selected" version -m "$ref" 2>/dev/null) || embedded=unavailable
+        printf 'reference_build_go=%s\n' "${embedded%%$'\n'*}"
+    fi
+}
+
 assess_inputs() {
     local cmd missing=''
     for cmd in make gcc pkg-config tar gzip sha256sum awk sed grep; do
@@ -488,8 +593,17 @@ assess_inputs() {
     [[ -r $ROOT/dist/$ARCHIVE ]] || missing+=" $ARCHIVE"
     if [[ -n $missing ]]; then
         assess_row source-inputs REVIEW "Missing commands or local archives:$missing"
+        assess_action source-inputs USER_SPACE "Stage sources or supply the missing build tools via private or managed prefixes."
     else
         assess_row source-inputs OBSERVED "Commands and archives visible. Run the build assessment to check hashes, versions and headers."
+    fi
+    if [[ -f $WORK/libseccomp/files.sha256 ]]; then
+        assess_row libseccomp OBSERVED "Private libseccomp manifest found. The build probe verifies its files and tests linking."
+    elif pkg-config --atleast-version=2.3.1 libseccomp 2>/dev/null; then
+        assess_row libseccomp OBSERVED "Development metadata visible via pkg-config. Confirm by compiling the build probe."
+    else
+        assess_row libseccomp REVIEW "No development metadata detected for this account."
+        assess_action libseccomp USER_SPACE "Select a shared libseccomp module or use ./check fetch --seccomp and ./check seccomp before the source build."
     fi
 }
 
@@ -502,14 +616,28 @@ assess_mpi() {
         assess_trial mpi-compile assess_mpi_compile "$wrapper"
         if [[ $trial == ok ]]; then
             assess_row mpi-compile "$gate" "Compiled the kit MPI program. No ranks were launched."
-        else assess_row mpi-compile BLOCKED "Select the matching site compiler wrapper and headers."; fi
-    else assess_row mpi-compile REVIEW "Check MPICC on the build host or provide a verified prebuilt MPI program."; fi
+        else
+            assess_row mpi-compile BLOCKED "Select the matching compiler wrapper and headers."
+            assess_action mpi-compile USER_SPACE "Check the loaded MPI stack, wrapper and link flags."
+        fi
+    else
+        assess_row mpi-compile REVIEW "Check MPICC on the build host or provide a verified prebuilt MPI program."
+        if ! type -P "$wrapper" >/dev/null; then
+            assess_action mpi-compile USER_SPACE "Select or build a compatible MPI stack in an authorized prefix, then set MPICC."
+        fi
+    fi
     if [[ -n $launcher ]] && type -P "${launcher%% *}" >/dev/null; then
         assess_row mpi-launch OBSERVED "Launcher visible. Placement and process manager compatibility require an allocation test."
-    else assess_row mpi-launch REVIEW "Run inside an allocation with a matching launcher."; fi
+    else
+        assess_row mpi-launch REVIEW "Run inside an allocation with a matching launcher."
+        if [[ -n $launcher ]]; then assess_action mpi-launch USER_SPACE "Load a compatible launcher client or configure MPI_LAUNCHER."; fi
+    fi
     if type -P fi_info >/dev/null || pkg-config --exists libfabric 2>/dev/null; then
         assess_row libfabric OBSERVED "fi_info or libfabric metadata visible. Confirm provider use in a two-node workload."
-    else assess_row libfabric REVIEW "Check fabric modules and binds. MPI may use another transport."; fi
+    else
+        assess_row libfabric REVIEW "MPI may use another transport."
+        assess_action libfabric USER_SPACE "If required, select a compatible userspace libfabric and provider stack. Check device access in an allocation."
+    fi
 }
 
 assess_mpi_compile() {
@@ -520,7 +648,7 @@ assess_mpi_compile() {
 
 assess_host() {
     local role=${1:-auto} compile=${ASSESS_COMPILE:-} assessment trial gate=CANDIDATE
-    local scratch tmp gotmp imgtmp work_ok scratch_ok go_ok img_ok build=REVIEW cmd missing=''
+    local scratch tmp gotmp imgtmp work_ok scratch_ok go_ok img_ok build=REVIEW cmd missing='' old_compiler=0
     case $role in
         auto) role=login; if [[ -n ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]]; then role=compute; fi ;;
         login|compute|build) ;;
@@ -531,6 +659,8 @@ assess_host() {
     assessment=$(mktemp -d "$WORK/assessment.XXXXXXXX")
     printf 'assessment_role=%s compile=%s\nassessment_file=%s/results.tsv\n' "$role" "$compile" "$assessment"
     printf 'capability\tresult\tnote\n' > "$assessment/results.tsv"
+    printf 'issue\towner\tnext_step\n' > "$assessment/actions.tsv"
+    printf 'assessment_actions=%s/actions.tsv\n' "$assessment"
     printf 'existing_apptainer=%s (optional reference)\n' "$(type -P apptainer || echo absent)"
     storage_info
     scratch=$(build_tmp_parent)
@@ -548,19 +678,34 @@ assess_host() {
     printf 'work_exec=%s build_tmp_exec=%s go_tmp_exec=%s image_tmp_exec=%s\n' "$work_ok" "$scratch_ok" "$go_ok" "$img_ok"
     if [[ $work_ok == ok ]]; then assess_row private-work OBSERVED "Created and executed a file in private WORK."
     else assess_row private-work BLOCKED "Choose shared executable WORK where the account can create files."; fi
+    if [[ $work_ok != ok || $scratch_ok != ok || $go_ok != ok || $img_ok != ok ]]; then
+        assess_action scratch USER_SPACE "Select an allowed executable WORK and scratch location. Ask for provisioning only if none is available."
+    fi
 
     assess_trial host-policy host_policy
     if [[ $trial != ok ]]; then gate=BLOCKED
     elif [[ $REQUIRE_HOST_FIPS != 1 ]]; then gate=LAB_ONLY; fi
     grep '^host_fips=' "$assessment/host-policy.log" || :
     case $gate in
-        BLOCKED) assess_row host-policy BLOCKED "Review the host flag, policy and Go overrides with the site." ;;
+        BLOCKED)
+            assess_row host-policy BLOCKED "Inspect host-policy.log for this kit's FIPS gate."
+            if grep -q '^host_fips=0 ' "$assessment/host-policy.log"; then
+                assess_action host-fips HOST_ADMIN "Use a FIPS-enabled host. Only authorized provisioning can change the system FIPS configuration."
+            elif grep -Eq 'GODEBUG fips140 override|FIPS test override' "$assessment/host-policy.log"; then
+                assess_action go-environment USER_SPACE "Review the shell override and retest the intended compiled defaults."
+            else
+                assess_action host-fips SECURITY_REVIEW "Confirm the host flag and vendor policy. An unknown flag cannot establish compliance."
+            fi ;;
         LAB_ONLY) assess_row host-policy LAB_ONLY "Host FIPS enforcement disabled. Exclude from site qualification." ;;
         *) assess_row host-policy OBSERVED "Host policy gate passed. Provider behavior and approval are separate." ;;
     esac
 
+    assess_go
     assess_inputs
-    if [[ $gate == BLOCKED || $work_ok != ok || $scratch_ok != ok || $go_ok != ok ]]; then
+    if [[ $old_compiler == 1 ]]; then
+        build=BLOCKED
+        assess_row source-build "$build" "Select an approved compatible compiler. Check host policy separately."
+    elif [[ $gate == BLOCKED || $work_ok != ok || $scratch_ok != ok || $go_ok != ok ]]; then
         build=BLOCKED
         assess_row source-build "$build" "Check host policy and executable WORK, TMPDIR and GOTMPDIR."
     elif [[ $compile == 0 ]]; then
@@ -573,6 +718,11 @@ assess_host() {
         else
             build=BLOCKED
             assess_row source-build "$build" "Inspect can-build.log for missing input, development tools or FIPS probe failure."
+            if grep -Ei 'FIPS|OpenSSL' "$assessment/can-build.log" | grep -Eq 'ERROR |failed|enabled=false'; then
+                assess_action source-provider SECURITY_REVIEW "Check the exact compiler and approved provider against the build probe log."
+            else
+                assess_action source-build USER_SPACE "Check local files, compilers, headers and library paths before requesting host changes."
+            fi
         fi
     fi
 
@@ -591,28 +741,35 @@ assess_host() {
         assess_row sif-assembly BLOCKED "Check policy and storage. Missing tools or files:${missing:- none}."
     else assess_row sif-assembly "$gate" "Local assembly inputs only. Use ./check image after building the private CLI."; fi
 
-    assess_trial runtime runtime_checks
-    if [[ $trial == ok && $work_ok == ok && $gate != BLOCKED ]]; then
-        cat "$assessment/runtime.log"
-        assess_row direct-runtime "$gate" "Namespaces, FUSE access and a mount helper are available. Test actual SIF execution."
-    else assess_row direct-runtime BLOCKED "Check runtime.log, host policy and private WORK execution."; fi
+    if [[ -n $missing ]]; then assess_action sif-tools USER_SPACE "Select suitable tools and an approved image profile for this OS. Check any required vendor files with the site."; fi
+    assess_direct_runtime
     if assess_mapping /etc/subuid && assess_mapping /etc/subgid &&
        type -P newuidmap >/dev/null && type -P newgidmap >/dev/null; then
         assess_row multi-id OBSERVED "Local subordinate ranges and tools visible. A recipe must test effective permission."
-    else assess_row multi-id REVIEW "Check centrally managed mappings and helpers only for recipes needing multiple owners."; fi
+    else
+        assess_row multi-id REVIEW "Optional for multi-owner recipes. Centrally managed mappings may be invisible."
+        assess_action multi-id SITE_REVIEW "Only for multi-ID recipes, check delegated IDs and authorized mapping helpers. Single-owner builds can proceed independently."
+    fi
 
     assess_trial rpm-inputs assess_rpm_deps
     if [[ $trial != ok ]]; then
-        assess_row rpm-build BLOCKED "Use a provisioned RPM builder and system development RPMs. See rpm-inputs.log."
+        assess_row rpm-build BLOCKED "The evaluation spec needs RPM tools and registered BuildRequires. See rpm-inputs.log."
+        assess_action rpm-build USER_SPACE "Choose a matching prepared RPM build environment. This does not block a private source build."
     else assess_row rpm-build "$build" "RPM tools and development providers visible. Source checks also required."; fi
     assess_trial python assess_python
     if [[ $trial == ok ]]; then
         cat "$assessment/python.log"
         assess_row python-ca OBSERVED "Host CPython and public trust bundle loaded. No DoD chain or HTTPS test."
-    else assess_row python-ca REVIEW "Check Python version, SSL support and CA_BUNDLE."; fi
+    else
+        assess_row python-ca REVIEW "Check Python version, SSL support and CA_BUNDLE."
+        assess_action python-ca USER_SPACE "Select CPython and a site-approved public CA bundle for this application."
+    fi
     assess_trial wheels assess_wheels
     if [[ $trial == ok ]]; then assess_row offline-wheels OBSERVED "Both pinned wheel digests match."
-    else assess_row offline-wheels REVIEW "Use ./check fetch --python on a connected host."; fi
+    else
+        assess_row offline-wheels REVIEW "No verified staged wheel pair."
+        assess_action offline-wheels USER_SPACE "For the Python example use ./check fetch --python on a connected host."
+    fi
     assess_mpi
     echo "Assessment complete. PASS means the inventory ran. Review each result before scheduling work."
 }
@@ -997,8 +1154,9 @@ PY
 END_FILE
 cat > 'scripts/rpm.sh' <<'END_FILE'
 # shellcheck shell=bash
-rpm_plan() (
-    local package=${1:-} expected=${2:-} manifest name arch
+# Set the caller's package and expected values after checking the exact input.
+rpm_candidate() {
+    local manifest name arch
     local -a builds
     command -v rpm >/dev/null || die "Load the native RPM tools."
     if [[ -z $package && -z $expected ]]; then
@@ -1019,9 +1177,88 @@ rpm_plan() (
     [[ $name == apptainer || $name == apptainer-site ]] || die "Expected an Apptainer RPM."
     [[ $arch == "$(uname -m)" ]] || die "Expected a native binary RPM."
     rpm -qp --qf 'planned_package=%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' "$package"
+}
+
+rpm_plan() (
+    local package=${1:-} expected=${2:-}
+    rpm_candidate
     echo "Local transaction test only. No dependencies are downloaded and no package is installed."
     rpm -U --test "$package" || die "Review missing dependencies, conflicts, policy or RPM database access with the administrator."
     echo "Local RPM test passed. Publisher trust, site approval and actual workload tests remain separate."
+)
+
+# Inspect the actual binaries without invoking them. The reader's own Go
+# release and defaults say nothing about the toolchain used by a packager.
+rpm_fips_file() {
+    local file=$1 role=$2 metadata header go_backend go_release fingerprint
+    metadata=$(go version -m "$file") || die "Unable to inspect $role with go version -m."
+    header=${metadata%%$'\n'*}
+    header=${header#*: }
+    go_release=${header%% X:*}
+    case $go_release in
+        go1.26.*" (Red Hat "*) go_backend=redhat-openssl ;;
+        go1.27.*" (Red Hat "*) go_backend=redhat-native-auto ;;
+        *)
+            [[ $go_release =~ ^go1\.[0-9]+\.[0-9]+$ ]] || die "Review unrecognized $role compiler $go_release."
+            go_backend=go-native ;;
+    esac
+    printf 'rpm_component=%s sha256=%s compiler=%s\n' "$role" "$(digest "$file")" "$go_release"
+    check_metadata "$file"
+    grep -Eq '^[[:space:]]*build[[:space:]]+GOOS=linux$' <<<"$metadata" || die "Unexpected target OS."
+    grep -Eq '^[[:space:]]*build[[:space:]]+CGO_ENABLED=1$' <<<"$metadata" || die "Review cgo setting."
+    fingerprint=$(awk '$1=="build" && $2 ~ /^(GOFIPS140|GOARCH|DefaultGODEBUG|GOEXPERIMENT)=/ {print $2}' <<<"$metadata" | LC_ALL=C sort)
+    if [[ $role == cli ]]; then
+        pair_id="$header $fingerprint"
+    elif [[ "$header $fingerprint" != "$pair_id" ]]; then
+        die "CLI and starter have different Go toolchains or build settings."
+    fi
+    printf 'rpm_profile=%s component=%s\n' "$go_backend" "$role"
+}
+
+rpm_fips() (
+    local package=${1:-} expected=${2:-} pair_id='' dir rows path file role hash target=''
+    local -a query
+    echo "Static inspection only. No RPM code is executed. Runtime mode and approval are untested."
+    command -v rpm >/dev/null || die "Select an RPM inspection host."
+    if [[ $package == installed ]]; then
+        target=${RPM_APPTAINER:-$(type -P apptainer || :)}
+        [[ $target == /* && -f $target ]] || die "Set RPM_APPTAINER to an installed executable."
+        target=$(readlink -f "$target")
+        package=$(rpm -qf --qf '%{NAME}' "$target") || die "The selected executable is not RPM-owned."
+        [[ $package == apptainer || $package == apptainer-site ]] || die "Review the executable's RPM owner."
+        query=(-q "$package")
+        rpm -q --qf 'installed_package=%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' "$package"
+    else
+        rpm_candidate
+        query=(-qp "$package")
+        if ! command -v rpm2cpio >/dev/null || ! command -v cpio >/dev/null; then die "Load rpm2cpio and GNU cpio."; fi
+    fi
+    go_inspector
+    [[ $(rpm "${query[@]}" --qf '%{FILEDIGESTALGO}') == 8 ]] || die "Expected SHA-256 file digests from one RPM."
+    rows=$(rpm "${query[@]}" --qf '[%{FILENAMES}|%{FILEDIGESTS}\n]')
+    dir=$(mktemp -d "$WORK/rpm-metadata.XXXXXXXX")
+    trap 'rm -f -- "$dir/cli" "$dir/starter"; rmdir -- "$dir"' EXIT
+    for role in cli starter; do
+        if [[ $role == cli ]]; then
+            path=$(awk -F'|' '$1 ~ /\/bin\/apptainer$/ {print $1}' <<<"$rows")
+        else
+            path=$(awk -F'|' '$1 ~ /\/apptainer\/bin\/starter$/ {print $1}' <<<"$rows")
+        fi
+        [[ $path =~ ^/[a-zA-Z0-9_./+-]+$ ]] || die "Expected one regular $role location in this package."
+        hash=$(awk -F'|' -v path="$path" '$1==path {print $2}' <<<"$rows")
+        [[ $hash =~ ^[0-9a-f]{64}$ ]] || die "Missing $role file digest."
+        file=$dir/$role
+        if [[ -n ${target:-} ]]; then
+            [[ $role != cli || $target == "$path" ]] || die "Selected executable does not match the RPM path."
+            cat "$path" > "$file"
+        else
+            rpm2cpio "$package" | cpio --quiet -i --to-stdout ".$path" > "$file"
+        fi
+        [[ $(digest "$file") == "$hash" ]] || die "$role content differs from RPM metadata."
+        rpm_fips_file "$file" "$role"
+    done
+    if [[ -z ${target:-} ]]; then verify "$package" "$expected"; fi
+    echo "rpm_metadata=MATCHED runtime=UNTESTED approval=UNTESTED"
 )
 
 build_rpm() {
@@ -1423,10 +1660,11 @@ import sys
 import tempfile
 
 ASSESS = ("assess-login", "assess-build", "assess-compute")
+RPM_METADATA = ("rpm-fips", "rpm-fips-installed")
 RESEARCH = ("research-1", "research-2")
 STAGES = ASSESS + ("packages", "can-build", "preflight", "verify", "build", "image", "linkage", "hello", "login", "test", "test-1",
           "test-2", "stage-images", "matrix", "python-image", "python", "python-online", "python-build",
-          "feature", "rpm", "rpm-plan", "rpm-test", "storage", "smoke", "mpi-1", "mpi-2") + RESEARCH
+          "feature", "rpm", "rpm-plan", "rpm-test", "storage", "smoke", "mpi-1", "mpi-2") + RPM_METADATA + RESEARCH
 SCOPED = {"image", "linkage", "hello", "login", "test", "test-1", "test-2",
           "storage", "smoke", "mpi-1", "mpi-2"}
 CORE = {"verify", "build", "login", "test", "test-1", "test-2"}
@@ -1454,6 +1692,8 @@ def read_attempt(log):
         outcome = "ASSESSED"
     if stage == "packages":
         outcome = {"PASS": "INVENTORIED", "FAIL": "UNKNOWN"}.get(outcome, outcome)
+    if stage in RPM_METADATA:
+        outcome = {"PASS": "METADATA MATCH", "FAIL": "REVIEW"}.get(outcome, outcome)
     return dict(stage=stage, result=outcome,
                 host=first(r"^stage=\S+ host=(\S+)", text, "?"),
                 utc=first(r"^stage=.*? utc=(\S+)", text, "?"),
@@ -1462,7 +1702,29 @@ def read_attempt(log):
                 selected=selected, path=log, text=text)
 
 
-def site_brief(latest, stamp, selected, research_sha):
+def action_summary(scans):
+    if not scans:
+        return []
+    owners = ("HOST_ADMIN", "SITE_REVIEW", "SECURITY_REVIEW", "USER_SPACE")
+    lines = ["", "## Who can address the findings", "",
+             "A missing tool can be supplied by a user or application manager. Only changes to protected host resources need host privileges.",
+             "An empty host column means no privileged change was identified by these probes. Verify deferred and optional workloads separately.",
+             "", "| Role and host | Host operator | Site review | Security review | User or application manager |",
+             "| --- | --- | --- | --- | --- |"]
+    for (stage, host), rec in scans.items():
+        actions = re.findall(r"^action=([\w-]+) owner=([A-Z_]+) note=", rec["text"], re.M)
+        row = [stage[7:] + " " + host]
+        for owner in owners:
+            values = [name for name, group in actions if group == owner]
+            if rec["result"] != "ASSESSED" or "assessment_actions=" not in rec["text"]:
+                row.append("RESCAN")
+            else:
+                row.append(", ".join(values) or "—")
+        lines.append("| " + " | ".join(row) + " |")
+    return lines
+
+
+def site_brief(latest, stamp, selected, research_sha, actions):
     lines = ["# Site trial for Apptainer", "", "Prepared " + stamp + ". Private draft for site review.",
              "", "Primary SIF  " + (selected or "unselected"),
              "Research SIF  " + (research_sha or "unselected"), "",
@@ -1481,6 +1743,7 @@ def site_brief(latest, stamp, selected, research_sha):
                ("feature", "Data SIF feature"), ("research-1", "One-node LAMMPS"),
                ("research-2", "Two-node LAMMPS"), ("packages", "Repository inventory"),
                ("rpm", "Build and audit RPM"), ("rpm-plan", "Local transaction dry run"),
+               ("rpm-fips", "Candidate RPM crypto metadata"), ("rpm-fips-installed", "Installed RPM crypto metadata"),
                ("rpm-test", "Installed RPM execution")]
     for stage, label in fields:
         rec = latest.get(stage)
@@ -1491,6 +1754,7 @@ def site_brief(latest, stamp, selected, research_sha):
         lab = " (lab)" if "require_host_fips=0" in rec["text"] else ""
         lines.append("| {} | {}{} | {} | {} | {} | {} |".format(
             label, rec["result"], lab, rec["host"], rec["utc"], uid, rec["flag"]))
+    lines.extend(actions)
     lines.extend(["", "Each result covers its own inputs. See [the evidence](summary.md) for versions, "
                   "per-host prerequisites, comparison logs and any differences between installations.",
                   "Lab runs are excluded from site qualification. FIPS approval and fabric use require independent review.",
@@ -1575,7 +1839,9 @@ def summarize(work, image, selected, research_sha=""):
                         r"overlay_mode=|inside_uid=|root_filesystem=|Writable bind round trip|"
                         r"kit_source_target=|package_cli=|installed_rpm=|installed_apptainer_native=|"
                         r"package_manager=|repository_rpm=|latest_visible_rpm=|installed_matches_visible_evr=|"
-                        r"assessment_role=|assessment_file=|assessment=|RESEARCH_RESULT=|"
+                        r"assessment_role=|assessment_file=|assessment_actions=|action=|assessment=|RESEARCH_RESULT=|"
+                        r"rpm_component=|rpm_profile=|rpm_metadata=|GOFIPS140=|GOEXPERIMENT=|DefaultGODEBUG=|"
+                        r"path_go=|selected_go=|reference_build_go=|namespace_limit=|"
                         r"research_sif_sha256=|input_sha256=|profile_sha256=|energy_comparison=|"
                         r"selected_sif_sha256=|storage role=|ERROR |FATAL:|\| [\w-]+ \| |"
                         r"Advertised commands|Helper names)", line):
@@ -1583,18 +1849,28 @@ def summarize(work, image, selected, research_sha=""):
     if scans:
         lines.extend(["", "## Host readiness", "",
                       "Latest assessment per role and host. CANDIDATE still needs a workload test.",
-                      "", "| Role | Host | Source | RPM | SIF | Runtime | Python CA | MPI compile | Fabric |",
-                      "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"])
+                      "", "| Role | Host | Source | RPM | SIF | Runtime | Python CA | MPI compile | Fabric | Go version | Namespaces | FUSE device | Helpers |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"])
         for (stage, host), rec in scans.items():
             values = dict(re.findall(r"^assessment=([\w-]+) result=([A-Z_]+) ", rec["text"], re.M))
             if rec["result"] != "ASSESSED":
                 values = {}
-            keys = ("source-build", "rpm-build", "sif-assembly", "direct-runtime", "python-ca", "mpi-compile", "libfabric")
+            keys = ("source-build", "rpm-build", "sif-assembly", "direct-runtime", "python-ca", "mpi-compile", "libfabric",
+                    "go-compiler", "namespaces", "fuse-device", "mount-helpers")
             row = [stage[7:], host] + [values.get(k, "UNKNOWN") for k in keys]
             lines.append("| " + " | ".join(row) + " |")
             if latest[stage] is not rec:
                 detail.extend(["", "## {} on {}".format(stage, host), "", "Log  " + str(rec["path"]), ""])
-                detail.extend("    " + x for x in rec["text"].splitlines() if x.startswith("assessment"))
+                detail.extend("    " + x for x in rec["text"].splitlines() if x.startswith(
+                    ("assessment", "action=", "selected_go=", "path_go=", "reference_build_go=", "namespace_limit=")))
+    actions = action_summary(scans)
+    lines.extend(actions)
+    for stage in RPM_METADATA:
+        if stage in latest:
+            rec = latest[stage]
+            profile = first(r"^rpm_profile=([a-z0-9-]+) ", rec["text"])
+            if rec["result"] == "METADATA MATCH" and profile:
+                lines.extend(["", stage + " build profile " + profile + ". Runtime activation and approval are untested."])
     if "packages" in latest:
         lines.extend(["", first(r"^(latest_visible_rpm=.*)$", latest["packages"]["text"],
                                 "Repository candidate unknown. See the package inventory log.")])
@@ -1616,7 +1892,7 @@ def summarize(work, image, selected, research_sha=""):
         lines.extend(["", "No matching records found. Check WORK and the image settings."])
     lines.extend(["", "FIPS evidence covers recorded host flags and probe processes only. Formal approval requires site review.",
                   "A pass applies only to the tested workload. Inspect version, helper and policy differences before recommending deployment."])
-    return lines, detail, site_brief(latest, stamp, selected, research_sha)
+    return lines, detail, site_brief(latest, stamp, selected, research_sha, actions)
 
 
 if __name__ == "__main__":
@@ -1756,6 +2032,8 @@ host_policy() {
     if command -v openssl >/dev/null; then openssl version || :; fi
     [[ $REQUIRE_HOST_FIPS == 0 || $mode == 1 ]] || die "Host FIPS flag is not 1. For a non-qualifying lab run only, use REQUIRE_HOST_FIPS=0."
     [[ ,${GODEBUG:-}, != *,fips140=* ]] || die "Review and remove the GODEBUG fips140 override before testing compiled defaults."
+    [[ -z ${GOLANG_NATIVE_HOSTFIPS_OVERRIDE+x}${OPENSSL_FORCE_FIPS_MODE+x}${GOLANG_FIPS+x} ]] ||
+        die "A FIPS test override is set. Use an unmodified site environment."
 }
 
 inventory() {
@@ -1776,7 +2054,7 @@ inventory() {
     df -PT "$WORK" "${TMPDIR:-/tmp}"
 }
 
-prepare_go() {
+go_inspector() {
     if [[ ${USE_STAGED_GO:-0} == 1 ]]; then
         [[ $(uname -m) == x86_64 ]] || die "Staged Go is only for Linux x86_64. Load a matching Go module."
         verify "$ROOT/dist/$GO_ARCHIVE" "$GO_SHA"
@@ -1790,14 +2068,29 @@ prepare_go() {
         export PATH=$WORK/toolchain/bin:$PATH
         unset GOROOT
     fi
-    command -v go || die "Load Go >=1.26.10 or stage a toolchain. See README.md."
+    command -v go || die "Load a Go toolchain or select staged Go. See README.md."
+    export GOTOOLCHAIN=local GOPROXY=off GOWORK=off
+}
+
+# Compare numerically. Older Go releases sometimes omit the zero patch level.
+go_version_floor() {
+    local release_text=$1
+    [[ $release_text =~ ^go([0-9]+)\.([0-9]+)(\.([0-9]+))?($|[-+ ]) ]] || return 2
+    (( BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && (BASH_REMATCH[2] > 26 ||
+        (BASH_REMATCH[2] == 26 && ${BASH_REMATCH[4]:-0} >= 10))) ))
+}
+
+prepare_go() {
+    go_inspector
     # Keep the upstream starter's go clean -cache away from the user's cache.
-    export GOCACHE=$WORK/gocache GOPATH=$WORK/gopath GOTOOLCHAIN=local GOWORK=off
-    export GOPROXY=off GOFIPS140=v1.0.0 GOMAXPROCS=${JOBS:-2}
+    export GOCACHE=$WORK/gocache GOPATH=$WORK/gopath
+    export GOFIPS140=v1.0.0 GOMAXPROCS=${JOBS:-2}
     [[ $GOMAXPROCS =~ ^[1-9][0-9]*$ ]] || die "JOBS must be a positive integer."
     local gv
     gv=$(go version)
     echo "$gv"
+    go_version_floor "${gv#go version }" ||
+        die "Apptainer $VERSION needs a recognized Go >=1.26.10. Select a compatible approved module or prefix. See HISTORY.md."
     if [[ $gv == *"Red Hat"* && ,${GOEXPERIMENT:-}, != *,strictfipsruntime,* ]]; then
         export GOEXPERIMENT="${GOEXPERIMENT:+$GOEXPERIMENT,}strictfipsruntime"
     fi
@@ -1808,11 +2101,13 @@ prepare_go() {
     # a different provider or change the host's crypto settings.
     if [[ $gv == go1.26.*" (Red Hat "* && $(go env GOOS) == linux ]]; then
         go_backend=redhat-openssl
+    elif [[ $gv == go1.27.*" (Red Hat "* && $(go env GOOS) == linux ]]; then
+        go_backend=redhat-native-auto
+    elif [[ $gv == *" (Red Hat "* ]]; then
+        die "Review this Red Hat Go release before selecting a provider."
     fi
     printf 'checking_fips_backend=%s\n' "$go_backend"
-    [[ $gv =~ ^go([0-9]+)\.([0-9]+)\.([0-9]+)($|[-+ ]) ]] || die "Unrecognized Go release $gv"
-    (( BASH_REMATCH[1] > 1 || BASH_REMATCH[2] > 26 || (BASH_REMATCH[2] == 26 && BASH_REMATCH[3] >= 10) )) ||
-        die "Apptainer $VERSION requires at least Go 1.26.10"
+    go_version_floor "$gv" || die "Review go env GOVERSION ($gv). Need Go >=1.26.10."
     go env -json GOARCH GOOS GOROOT GOTMPDIR GOEXPERIMENT GOFIPS140 CGO_ENABLED CC
     [[ $(go env CGO_ENABLED) == 1 ]] || die "Use a native Go toolchain with cgo enabled."
 }
@@ -1823,7 +2118,7 @@ check_metadata() {
     settings=$(awk '$1=="build" && $2 ~ /^(GOFIPS140|DefaultGODEBUG|GOEXPERIMENT|CGO_ENABLED|GOOS|-tags)=/ {print $2}' <<<"$out")
     printf '%s\n%s\n' "${out%%$'\n'*}" "$settings"
     grep -Eq '^GOFIPS140=v1\.0\.0(-[[:alnum:]]+)?$' <<<"$settings" || die "Unexpected Go crypto module in $1"
-    if [[ $go_backend == redhat-openssl ]]; then
+    if [[ $go_backend == redhat-openssl || $go_backend == redhat-native-auto ]]; then
         [[ ${out%%$'\n'*} == *": $go_release "* ]] || die "Unexpected Red Hat Go release in $1"
         if ! grep -qx 'GOOS=linux' <<<"$settings" || ! grep -qx 'CGO_ENABLED=1' <<<"$settings"; then
             die "Red Hat Go requires Linux and cgo in $1"
@@ -1832,7 +2127,15 @@ check_metadata() {
            ! grep -Eq ' X:([^, ]+,)*strictfipsruntime(,|$)' <<<"${out%%$'\n'*}"; then
             die "Missing strictfipsruntime in $1"
         fi
-        if grep -Eq '^(DefaultGODEBUG=([^,]+,)*fips140=|GOEXPERIMENT=([^,]+,)*nostrictfipsruntime(,|$)|-tags=([^,]+,)*(no_openssl|purego|gocrypt|msan|cmd_go_bootstrap)(,|$))' <<<"$settings"; then
+        if grep -Eq '^GOEXPERIMENT=([^,]+,)*nostrictfipsruntime(,|$)' <<<"$settings"; then
+            die "Conflicting Red Hat strict mode in $1"
+        fi
+    fi
+    if [[ $go_backend == redhat-native-auto ]]; then
+        grep -Eq '^DefaultGODEBUG=([^,]+,)*fips140=auto(,|$)' <<<"$settings" ||
+            die "No Red Hat Go 1.27 host-auto default in $1"
+    elif [[ $go_backend == redhat-openssl ]]; then
+        if grep -Eq '^(DefaultGODEBUG=([^,]+,)*fips140=|-tags=([^,]+,)*(no_openssl|purego|gocrypt|msan|cmd_go_bootstrap)(,|$))' <<<"$settings"; then
             die "Go build settings conflict with the Red Hat OpenSSL backend in $1"
         fi
         # Look for the linked Go function even in stripped binaries. OpenSSL
@@ -2045,13 +2348,40 @@ runtime_helpers() {
     fi
 }
 
-runtime_checks() {
+# One set of non-mutating tests for the host survey and actual workload gates.
+# Probe the kernel and device independently of the selected filesystem helpers.
+probe_namespaces() {
+    if ! type -P unshare >/dev/null; then
+        echo "namespace_probe=missing-tool"
+        return 1
+    fi
+    if unshare -Ur -m true; then
+        echo "namespace_probe=ok"
+        echo "User and mount namespace probe passed"
+        return 0
+    fi
+    echo "namespace_probe=failed"
+    echo "Cannot create a root-mapped user and mount namespace here"
+    return 1
+}
+
+probe_fuse_device() {
+    if [[ ! -c /dev/fuse ]]; then
+        echo "fuse_device=absent"
+    elif (exec 3<>/dev/fuse); then
+        echo "fuse_device=ok"
+        echo "Opened /dev/fuse"
+        return 0
+    else
+        echo "fuse_device=unavailable"
+    fi
+    echo "Cannot open /dev/fuse for the SIF mount test"
+    return 1
+}
+
+probe_runtime_tools() {
     local bad=0
     runtime_helpers
-    if unshare -Ur -m true; then echo "User and mount namespace probe passed"
-    else echo "Cannot create a root-mapped user and mount namespace here"; bad=1; fi
-    if [[ -c /dev/fuse ]] && (exec 3<>/dev/fuse); then echo "Opened /dev/fuse"
-    else echo "Cannot open /dev/fuse for the SIF mount test"; bad=1; fi
     if ! command -v squashfuse_ll && ! command -v squashfuse; then
         echo "Load squashfuse_ll or squashfuse for direct SIF mounting"; bad=1
     fi
@@ -2061,7 +2391,15 @@ runtime_checks() {
     if [[ ${runtime_role:-user} == user && ${OVERLAY_MODE:-auto} == driver ]] && ! command -v fuse-overlayfs; then
         echo "Load fuse-overlayfs to use OVERLAY_MODE=driver"; bad=1
     fi
-    (( bad == 0 )) || die "Runtime prerequisites missing on $(uname -n). Check site policy and modules."
+    (( bad == 0 )) || die "Check the filesystem helpers and modules on $(uname -n)."
+}
+
+runtime_checks() {
+    local failed_probe=0
+    probe_namespaces || failed_probe=1
+    probe_fuse_device || failed_probe=1
+    probe_runtime_tools
+    (( failed_probe == 0 )) || die "Runtime prerequisites missing on $(uname -n). Check site policy and modules."
 }
 
 verify_install() {
@@ -2877,8 +3215,10 @@ import (
 
 func main() {
 @TAB@enabled, version := fips140.Enabled(), fips140.Version()
-@TAB@fmt.Printf("go_fips_enabled=%t module=%s sha256=%x\n", enabled, version, sha256.Sum256([]byte("abc")))
-@TAB@if !enabled || version != "v1.0.0" {
+@TAB@digest := fmt.Sprintf("%x", sha256.Sum256([]byte("abc")))
+@TAB@fmt.Printf("go_fips_enabled=%t module=%s sha256=%s\n", enabled, version, digest)
+@TAB@if !enabled || version != "v1.0.0" ||
+@TAB@@TAB@digest != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
 @TAB@@TAB@os.Exit(1)
 @TAB@}
 }
@@ -3300,31 +3640,31 @@ fi
 END_FILE
 sha256sum -c <<'END_HASHES'
 2c5201fea5f7cba631fbaa53626f146b238d8686b96d3b0ae546cff6739e28d7  .gitignore
-5aa6ddf5bbaac713b118f1bb6f0245ff78be2016c3da46cc88598509e6682906  check
+f3e40e96ac6531de14eafb1146788a38f8cea658acf3b5eddee49ffd3dc283ec  check
 7f6b3b39a205df231bd9273db192fa00724edfbdd601c576a27d6bf7bac17aab  submit
 e221568baaf035c1cec9d8e6ba159e6c24f4f37d56d98f589e1d7b7de3e7cbda  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
-39dd10ca55878dd4bcb763ad1ed594718317b5b4468daa832a85a15898c74c0b  scripts/assess.sh
+b4fdbc0c20b3583d963bc06c182b1eb1f5a1a578e3120accb1875add7f9bcf76  scripts/assess.sh
 96e0ee14146f9f5a55691ea13e3896026462eb74d8f9c04606a997cfb9375735  scripts/packages.sh
 fd5a64598d869bd0219441cf73eb1434518efa0d46dbe5fce617a755c7b97bb2  scripts/research.sh
 9d03b06b64ac4281ebd7112783540c8616e08e746d2c7fc4c691da0aab5649b3  src/lj.in
 53b030e6a890b00b0b4fb51e1995da3bfd61759f1c55cf12619e6eb50ae10fe7  examples/research.def
-d5923bbe9ef5e786bbba3d750a40da25a3e9936c1d71c599f66507d00da8a747  scripts/rpm.sh
+60f50b886b1cc0a9bfe0107cc7b8b2cb2d984d8c3966574e866fb6f5e7376253  scripts/rpm.sh
 fbe253d707428fbddb44992243b3ec70f04df9ba53c28abe317e68b730d14c44  scripts/installed.sh
 5fef2254e5f730613eb0653c360c5ed1bf69cd10bee369797d379d8876410e86  scripts/apptainer-site.spec
 5c4527c2c5b6591bf8669a01d420682be7dac1ae4f96d9531dde97af6fe25de0  scripts/workloads.sh
 91683d967c939317a87846e42ad3b10586b4f48f7c78baaf71b41b1c036f24ed  scripts/compute.sh
 b49933023a5e899c7297c1f0c44dbef2198817900672cb9ca43b70564383855e  jobs/compute.slurm
 954aff0fed664e56a8e97bc524fd8c1ee65d7a3c4fb6fe0fd2eac8e389ed548d  jobs/compute.pbs
-6b589ff7acfb02c7cdb558a5c1ded3811c64d9ed8ecaee5c62e49de5da836955  src/status.py
+63bf1f0a39dd2f6271fd9e0dcfcfc4cda34bda44f878f3716e20c66af959ba97  src/status.py
 b0fe86028c8a92a5969fb2776bd5f1504b57edf7f0cd81fdee782d1cf2f07be8  scripts/release.sh
-2a562d4bf0387c471a16fd58000a10d53fd0e54814301ce3802563cc7018bd89  scripts/build.sh
-c253821a98a9f7e7aab7e629551b092af02160a78471d59ec5633d7a5f8818ad  scripts/runtime.sh
+2acd7ff38de6e51fabe111dfa447f0c94dfefe25aa7907b76522d179b449379d  scripts/build.sh
+0787131757849e1636b5e16aa4e8f084d10d191193ae7db00ce96d55ff492677  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
 adc509a718afcac7f224b2c72182e7b336cd62e5cbadc780d933dd5a528b365b  scripts/mpi.sh
 f0b6533bb942932d642dcd03f45851b994d5b0981427d111f29c27989699ec36  scripts/compare.sh
 06456d7d40cebebaac45ede4202e5450d3393ac86daf859b99f88b818ee6ba63  scripts/report.sh
-cd870e5ba68966f2094ff1df7f989b6b1236ca9ee03779838b58d614bcf9bde0  src/fips.go
+c26c134f3ab6efa134103929c2e63e4652101c7544e03850f9e2998d72fbc878  src/fips.go
 22094967d020e0a1e6d8488389aa74a9d50350fb82831ca5f164635ba317123e  src/fips_redhat.go
 5373cd6f7c3e070e473a8e8b68fed71820fe2ed8aa02dddd0aea26c1f5137d47  src/mpi.c
 f84157cbfa495f8f6f438dabf45450fd4e8cf1d068b12ead8cc4879cd9659a6c  src/pack_python.py

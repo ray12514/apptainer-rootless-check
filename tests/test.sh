@@ -157,6 +157,11 @@ printf '%s\n' '-----BEGIN CERTIFICATE-----' '-----BEGIN PRIVATE KEY-----' > "$WO
 if (CA_BUNDLE="$WORK/invalid.pem" select_ca) >/dev/null 2>&1; then die "Private key bundle accepted"; fi
 if (CA_BUNDLE="$WORK/data" select_ca) >/dev/null 2>&1; then die "Non-PEM bundle accepted"; fi
 go() { cat "$WORK/meta"; }
+(
+    export REQUIRE_HOST_FIPS=0 GOLANG_NATIVE_HOSTFIPS_OVERRIDE=1
+    if (host_policy) > "$WORK/vendor-override" 2>&1; then die "Lab override accepted by site checks"; fi
+    grep -q 'FIPS test override' "$WORK/vendor-override"
+)
 go_backend=go-native
 printf 'build GOFIPS140=v1.0.0-c2097c7c\nbuild DefaultGODEBUG=fips140=on\n' > "$WORK/meta"
 check_metadata fixture
@@ -205,6 +210,27 @@ EOF
     if (probe_fips "$fixture") > "$WORK/rejected" 2>&1; then die "Inactive provider accepted"; fi
     grep -qx 'openssl_fips_enabled=false' "$WORK/rejected"
     grep -q 'redhat-openssl probe failed' "$WORK/rejected"
+)
+
+(
+    source scripts/rpm.sh
+    pair_id=
+    cat > "$WORK/meta" <<EOF
+$WORK/data: go1.27.4 (Red Hat 1.27.4-1.el9_9) X:strictfipsruntime
+build GOEXPERIMENT=strictfipsruntime
+build CGO_ENABLED=1
+build GOFIPS140=v1.0.0-c2097c7c
+build GOOS=linux
+build DefaultGODEBUG=fips140=auto,tracebacklabels=0
+EOF
+    rpm_fips_file "$WORK/data" cli > "$WORK/parsed"
+    grep -q 'rpm_profile=redhat-native-auto component=cli' "$WORK/parsed"
+    rpm_fips_file "$WORK/data" starter >/dev/null
+    cp "$WORK/meta" "$WORK/auto"
+    for change in 's/fips140=auto/fips140=on/' 's/1.27.4/1.27.5/g' '/GOEXPERIMENT=/d' 's/1.27.4/1.28.0/g'; do
+        sed "$change" "$WORK/auto" > "$WORK/meta"
+        if (rpm_fips_file "$WORK/data" starter) >/dev/null 2>&1; then die "RPM metadata mismatch accepted"; fi
+    done
 )
 
 # Mock scheduler front ends only. The actual two-rank check runs in integration.sh.

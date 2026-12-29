@@ -28,6 +28,8 @@ zypper install apptainer
 
 These commands do not request `apptainer-suid`. Confirm the final installed state. Package availability and crypto build flags vary by platform. A signed RPM identifies its publisher and integrity. It does not confer FIPS approval.
 
+Before evaluating the package as a runtime, [check the actual CLI and starter build records](RPM-FIPS.md). Compare the system package, any custom rebuild and the candidate using their own digests. [HISTORY.md](HISTORY.md) explains why a host's current Go version cannot explain an earlier RPM build on its own.
+
 ## Test the installed RPM as an ordinary user
 
 Use a fresh checkout from [START-HERE.md](START-HERE.md#1-download-the-kit-and-apptainer) or the existing shared kit. The installed RPM test itself needs neither Go nor an existing private build. It checks the RPM owner and file verification, CLI and starter, version and reported install mode. It then runs a namespace and writable-bind workload. Where no SIF exists and the default fixture is selected, it builds a small local SIF with the package being tested. Existing proof images are reused with their recorded digests.

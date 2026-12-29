@@ -2,6 +2,8 @@
 
 **You can compile and install Apptainer into your own directory without an existing Apptainer.** A system copy is used for comparisons. The ability to execute containers depends on host policy and helpers.
 
+- [HISTORY.md — older systems, Go requirements by release and the FIPS incidents](HISTORY.md)
+- [RPM-FIPS.md — inspect the installed or proposed package offline](RPM-FIPS.md)
 - [FLEET.md — prerequisites, first installation and who needs privileges](FLEET.md#what-requires-privileges)
 - [After a passing login — current results and automated compute jobs](FLEET.md#after-a-passing-login)
 - [ASSESS.md — which login, build and compute hosts are candidates](ASSESS.md)
@@ -30,7 +32,7 @@ If you see `Permission denied` under `/tmp`, [build with WORKDIR](START-HERE.md#
 
 If `./check verify` stops at `seccomp.h: No such file or directory`, [build the missing libseccomp development files without sudo](START-HERE.md#fix-a-missing-seccomph).
 
-If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FIPS provider and retry](START-HERE.md#check-go-fips). The kit recognizes the Red Hat Go 1.26 OpenSSL backend.
+If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FIPS provider](START-HERE.md#check-go-fips). Red Hat Go 1.26 and 1.27 use different provider checks.
 
 **Why this can work.** The compiler only needs write access to the user's own directories. At execution time Linux user namespaces let Apptainer assemble a private mount view without granting host root privileges. SquashFUSE can expose the filesystem in the SIF. The program still runs under the user's host UID. The site controls whether namespaces, FUSE, user binds and execution from shared storage are allowed. See the [upstream namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html).
 
@@ -51,6 +53,7 @@ If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FI
 | `./check assess login`, `./check assess build`, `./check assess compute` | Checks individual prerequisites. The build role also compiles probes. Read each row in `./check status`. |
 | `./check packages` | Identifies installed binaries, RPM owners and the latest visible native repository candidate using the local cache. |
 | `./check rpm`, `./check rpm-plan`, `./check rpm-test` | Build a separate RPM, test its local dependencies, then exercise an administrator-installed package. See [ADMIN.md](ADMIN.md). |
+| `./check rpm-fips installed` or `./check rpm-fips` | Compare the CLI and starter's recorded Go versions and crypto settings in the installed or candidate RPM. This is a static check. |
 | `./check research 1` or `./check research 2` | Runs the same approved LAMMPS image under the selected runtimes in a matching allocation. |
 | `./check fips` | Optional isolated check of the host and the Go crypto provider. It runs automatically during verification and build. |
 | `./check verify` | Checks the system executable, real user and mount namespace creation, access to FUSE, image tools, source hashes, C headers, and a compiled Go FIPS probe. Validates configured image hashes, workload paths and optional Python inputs. Records the system path, digest and build configuration. |

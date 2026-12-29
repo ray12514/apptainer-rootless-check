@@ -2,7 +2,7 @@
 
 ## Platform requirements
 
-The [upstream source installation guide](https://github.com/apptainer/apptainer/blob/v1.6.1/INSTALL.md) lists packages for RHEL derivatives and SLE/openSUSE. Ask for existing modules or preinstalled prerequisites where necessary. The kit never installs system packages. [Package inventory](PACKAGES.md) and [the RPM dry run](ADMIN.md#check-local-dependencies-before-installation) query host package tools.
+**A source build needs no existing Apptainer, MPI installation or host root access.** Run [the host assessment](ASSESS.md) with the normal site environment first. The [upstream source installation guide](https://github.com/apptainer/apptainer/blob/v1.6.1/INSTALL.md) lists packages for RHEL derivatives and SLE/openSUSE. For a source build, a compatible tool or library can also come from a module or a writable installation directory. [RPM builds](ADMIN.md#build-a-separate-candidate) separately check package dependencies.
 
 | Stage | Requirements and boundaries |
 | --- | --- |
@@ -11,7 +11,24 @@ The [upstream source installation guide](https://github.com/apptainer/apptainer/
 | Image | `mksquashfs` from `squashfs-tools` on EL or `squashfs` on SLES 15 SP7, `ldd` and local shell utilities. The optional Python image needs a trusted, dynamically linked CPython 3.10+ installation. |
 | MPI | Matching site compiler wrapper, launcher, process manager, MPI libraries and fabric components. Site permission for application and library binds. |
 
-The [namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html) distinguishes ordinary non-setuid execution from full fakeroot with subordinate UID/GID maps. This demo uses no `--fakeroot`, subordinate ID allocation or setuid Apptainer helper. The administrator still controls kernel policy, filesystems, security profiles and permitted workloads. The kit makes no claims about privileged networking, GPU access, encrypted images, arbitrary package-manager builds, or all possible containers.
+The [namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html) distinguishes ordinary non-setuid execution from full fakeroot with subordinate UID/GID maps. The basic login test requires neither subordinate IDs nor a setuid Apptainer helper. [Definition builds](FLEET.md#typical-images-and-python) can have additional requirements, especially when a package needs files with several different owners.
+
+## Who can provide a missing dependency
+
+**Application managers can install shared software without host root.** Where the site delegates write access, an application manager can build non-setuid Apptainer, compilers, libseccomp, SquashFS utilities and [research software](RESEARCH.md#pick-the-site-profile) in versioned directories and publish modulefiles. Users need read and execute access to the release on the relevant nodes. Limit write access to the maintainers. If the default environment already supplies the required tools, use it as is.
+
+**Keep the validation workspace private.** The kit builds under `$WORK/install` and requires an owner-only `WORK`. For a shared release, follow the [Apptainer installation guide](https://apptainer.org/docs/admin/main/installation.html) with `--without-suid` and a separate managed `--prefix`. Use the site's reviewed toolchain and crypto settings.
+
+Have an ordinary user test that release from a fresh checkout and `WORK`. In `site.local.sh`, use the following settings, replacing the example path with the actual managed executable.
+
+```bash
+export COMPARE_SYSTEM=1
+export SYSTEM_APPTAINER=/shared/apps/apptainer/1.6.1/bin/apptainer
+```
+
+Run `source ./site.local.sh` before [verification and comparison](START-HERE.md#5-verify-and-build). The system column then describes that release, whether or not it came from an RPM.
+
+**Host changes require the appropriate site authority.** Installing SquashFUSE can resolve a missing command. Opening `/dev/fuse` and creating namespaces depend on kernel support and the account's permissions. If those probes fail, compare [login and compute assessments](ASSESS.md) before requesting a change. If only temporary storage blocks execution, select [permitted scratch](#temporary-storage). The platform team handles changes to host policy, protected mounts, drivers, device permissions and the system RPM database. The kit's [package inventory](PACKAGES.md) and [RPM dry run](ADMIN.md#check-local-dependencies-before-installation) query the system without installing packages.
 
 ## Private libseccomp
 
@@ -30,7 +47,10 @@ The [RHEL 8.10 startup report](https://github.com/apptainer/apptainer/issues/289
 The kit requests `GOFIPS140=v1.0.0` and disables automatic toolchain switching. [The Go API](https://pkg.go.dev/crypto/fips140) reports the selected native module version separately from whether native mode is active. The kit chooses a probe from the loaded toolchain **before** testing. It never switches providers after a failure. Run the [short diagnostic](START-HERE.md#check-go-fips) to see the build settings and the probe result.
 
 - **Red Hat Go 1.26 on Linux** uses the [downstream OpenSSL integration](https://github.com/golang-fips/go/tree/go1.26-fips-release). On this toolchain [the vendor implementation](https://github.com/golang-fips/go/blob/go1.26-fips-release/patches/000-fips.patch) connects `crypto/boring.Enabled()` to the OpenSSL backend. The [downstream default](https://github.com/golang-fips/go/blob/go1.26-fips-release/patches/012-default-fips-snapshot.patch) leaves native Go FIPS inactive for OpenSSL targets. The probe requires the vendor backend to report active, native mode to be off, the concrete SHA-256 implementation to come from the vendor's OpenSSL package and the hash of `abc` to match. The probe, CLI and starter must match the compiler release, record Linux, cgo, the pinned module and `strictfipsruntime`, and contain the vendor OpenSSL initialization symbol. Conflicting flags or unrecognized provider code stop the check.
-- **Upstream Go and other toolchains** must pass the native check. This requires `crypto/fips140.Enabled()` to be true and checks the probe, CLI and starter for the pinned module and the compiled `fips140=on` default.
+- **Red Hat Go 1.27 on Linux** uses [native Go with host detection](https://github.com/golang-fips/go/blob/dda0e0e2dfc2e6dac07c7111c0bba833704da73f/README.md). The kit checks for `strictfipsruntime`, `fips140=auto`, Linux, cgo and the pinned module. The native probe must actually report active. Other Red Hat compiler series require review.
+- **Upstream Go** must pass the native check. This requires `crypto/fips140.Enabled()` to be true and checks the probe, CLI and starter for the pinned module and the compiled `fips140=on` default.
+
+Both probe paths check a known SHA-256 result. [Inspect the packaged executables separately](RPM-FIPS.md). The normal site gate rejects explicit Go FIPS and vendor simulation overrides. Check the exact compiler and provider again whenever you change toolchains.
 
 The kit reruns the hashed probe on each execution host. It measures its own process. Binary metadata and linked code describe the build. Startup and workload tests provide additional evidence, but they cannot establish the provider used for every operation or certify Apptainer. The [Go FIPS documentation](https://go.dev/doc/security/fips140) and [NIST CMVP certificate 5247](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5247) concern the native Go module. An OpenSSL result requires review of the applicable vendor OpenSSL module, security policy, operating environment and approved services with the site security team.
 

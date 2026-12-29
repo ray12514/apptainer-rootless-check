@@ -56,6 +56,8 @@ host_policy() {
     if command -v openssl >/dev/null; then openssl version || :; fi
     [[ $REQUIRE_HOST_FIPS == 0 || $mode == 1 ]] || die "Host FIPS flag is not 1. For a non-qualifying lab run only, use REQUIRE_HOST_FIPS=0."
     [[ ,${GODEBUG:-}, != *,fips140=* ]] || die "Review and remove the GODEBUG fips140 override before testing compiled defaults."
+    [[ -z ${GOLANG_NATIVE_HOSTFIPS_OVERRIDE+x}${OPENSSL_FORCE_FIPS_MODE+x}${GOLANG_FIPS+x} ]] ||
+        die "A FIPS test override is set. Use an unmodified site environment."
 }
 
 inventory() {
@@ -76,7 +78,7 @@ inventory() {
     df -PT "$WORK" "${TMPDIR:-/tmp}"
 }
 
-prepare_go() {
+go_inspector() {
     if [[ ${USE_STAGED_GO:-0} == 1 ]]; then
         [[ $(uname -m) == x86_64 ]] || die "Staged Go is only for Linux x86_64. Load a matching Go module."
         verify "$ROOT/dist/$GO_ARCHIVE" "$GO_SHA"
@@ -90,14 +92,29 @@ prepare_go() {
         export PATH=$WORK/toolchain/bin:$PATH
         unset GOROOT
     fi
-    command -v go || die "Load Go >=1.26.10 or stage a toolchain. See README.md."
+    command -v go || die "Load a Go toolchain or select staged Go. See README.md."
+    export GOTOOLCHAIN=local GOPROXY=off GOWORK=off
+}
+
+# Compare numerically. Older Go releases sometimes omit the zero patch level.
+go_version_floor() {
+    local release_text=$1
+    [[ $release_text =~ ^go([0-9]+)\.([0-9]+)(\.([0-9]+))?($|[-+ ]) ]] || return 2
+    (( BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && (BASH_REMATCH[2] > 26 ||
+        (BASH_REMATCH[2] == 26 && ${BASH_REMATCH[4]:-0} >= 10))) ))
+}
+
+prepare_go() {
+    go_inspector
     # Keep the upstream starter's go clean -cache away from the user's cache.
-    export GOCACHE=$WORK/gocache GOPATH=$WORK/gopath GOTOOLCHAIN=local GOWORK=off
-    export GOPROXY=off GOFIPS140=v1.0.0 GOMAXPROCS=${JOBS:-2}
+    export GOCACHE=$WORK/gocache GOPATH=$WORK/gopath
+    export GOFIPS140=v1.0.0 GOMAXPROCS=${JOBS:-2}
     [[ $GOMAXPROCS =~ ^[1-9][0-9]*$ ]] || die "JOBS must be a positive integer."
     local gv
     gv=$(go version)
     echo "$gv"
+    go_version_floor "${gv#go version }" ||
+        die "Apptainer $VERSION needs a recognized Go >=1.26.10. Select a compatible approved module or prefix. See HISTORY.md."
     if [[ $gv == *"Red Hat"* && ,${GOEXPERIMENT:-}, != *,strictfipsruntime,* ]]; then
         export GOEXPERIMENT="${GOEXPERIMENT:+$GOEXPERIMENT,}strictfipsruntime"
     fi
@@ -108,11 +125,13 @@ prepare_go() {
     # a different provider or change the host's crypto settings.
     if [[ $gv == go1.26.*" (Red Hat "* && $(go env GOOS) == linux ]]; then
         go_backend=redhat-openssl
+    elif [[ $gv == go1.27.*" (Red Hat "* && $(go env GOOS) == linux ]]; then
+        go_backend=redhat-native-auto
+    elif [[ $gv == *" (Red Hat "* ]]; then
+        die "Review this Red Hat Go release before selecting a provider."
     fi
     printf 'checking_fips_backend=%s\n' "$go_backend"
-    [[ $gv =~ ^go([0-9]+)\.([0-9]+)\.([0-9]+)($|[-+ ]) ]] || die "Unrecognized Go release $gv"
-    (( BASH_REMATCH[1] > 1 || BASH_REMATCH[2] > 26 || (BASH_REMATCH[2] == 26 && BASH_REMATCH[3] >= 10) )) ||
-        die "Apptainer $VERSION requires at least Go 1.26.10"
+    go_version_floor "$gv" || die "Review go env GOVERSION ($gv). Need Go >=1.26.10."
     go env -json GOARCH GOOS GOROOT GOTMPDIR GOEXPERIMENT GOFIPS140 CGO_ENABLED CC
     [[ $(go env CGO_ENABLED) == 1 ]] || die "Use a native Go toolchain with cgo enabled."
 }
@@ -123,7 +142,7 @@ check_metadata() {
     settings=$(awk '$1=="build" && $2 ~ /^(GOFIPS140|DefaultGODEBUG|GOEXPERIMENT|CGO_ENABLED|GOOS|-tags)=/ {print $2}' <<<"$out")
     printf '%s\n%s\n' "${out%%$'\n'*}" "$settings"
     grep -Eq '^GOFIPS140=v1\.0\.0(-[[:alnum:]]+)?$' <<<"$settings" || die "Unexpected Go crypto module in $1"
-    if [[ $go_backend == redhat-openssl ]]; then
+    if [[ $go_backend == redhat-openssl || $go_backend == redhat-native-auto ]]; then
         [[ ${out%%$'\n'*} == *": $go_release "* ]] || die "Unexpected Red Hat Go release in $1"
         if ! grep -qx 'GOOS=linux' <<<"$settings" || ! grep -qx 'CGO_ENABLED=1' <<<"$settings"; then
             die "Red Hat Go requires Linux and cgo in $1"
@@ -132,7 +151,15 @@ check_metadata() {
            ! grep -Eq ' X:([^, ]+,)*strictfipsruntime(,|$)' <<<"${out%%$'\n'*}"; then
             die "Missing strictfipsruntime in $1"
         fi
-        if grep -Eq '^(DefaultGODEBUG=([^,]+,)*fips140=|GOEXPERIMENT=([^,]+,)*nostrictfipsruntime(,|$)|-tags=([^,]+,)*(no_openssl|purego|gocrypt|msan|cmd_go_bootstrap)(,|$))' <<<"$settings"; then
+        if grep -Eq '^GOEXPERIMENT=([^,]+,)*nostrictfipsruntime(,|$)' <<<"$settings"; then
+            die "Conflicting Red Hat strict mode in $1"
+        fi
+    fi
+    if [[ $go_backend == redhat-native-auto ]]; then
+        grep -Eq '^DefaultGODEBUG=([^,]+,)*fips140=auto(,|$)' <<<"$settings" ||
+            die "No Red Hat Go 1.27 host-auto default in $1"
+    elif [[ $go_backend == redhat-openssl ]]; then
+        if grep -Eq '^(DefaultGODEBUG=([^,]+,)*fips140=|-tags=([^,]+,)*(no_openssl|purego|gocrypt|msan|cmd_go_bootstrap)(,|$))' <<<"$settings"; then
             die "Go build settings conflict with the Red Hat OpenSSL backend in $1"
         fi
         # Look for the linked Go function even in stripped binaries. OpenSSL

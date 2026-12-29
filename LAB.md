@@ -2,6 +2,26 @@
 
 **28–29 December 2026** · Linux x86_64 environments on Docker Desktop's Linux 6.12.76 VM
 
+## Older default Go and private build tools
+
+An isolated, disconnected Linux environment started with Go 1.25.13 on PATH and no visible libseccomp development metadata. The [host survey](ASSESS.md) flagged the compiler as too old for Apptainer 1.6.1. The source preflight rejected it. UID 1001 then built private libseccomp 2.6.2 and selected the staged Go 1.26.12 toolchain. The C link check, source checks and native FIPS probe passed. The shell still reported the original Go 1.25.13 afterward.
+
+The lab lacked a host FIPS flag. This was a lab-only source preflight with the gate disabled. It did not build a second Apptainer or qualify a production host. Direct container execution was still blocked. This separates the [toolchain upgrade path](HISTORY.md#first-survey-on-an-older-system) from kernel and device access.
+
+## Offline RPM and FIPS comparison
+
+With networking disabled and no effective capabilities, an ordinary account [inspected the actual RPMs](RPM-FIPS.md). All six CLI and starter files agreed with their SHA-256 records. The inspection found distinct profiles for the same Apptainer release.
+
+| Apptainer 1.6.1 package | Compiler in CLI and starter | Compiled setting |
+| --- | --- | --- |
+| EPEL `apptainer-1.6.1-1.el9.x86_64` | Red Hat Go 1.27.4-1.el9_9 | `strictfipsruntime` and `fips140=auto` |
+| Lab UBI 9.9 `apptainer-site` | Upstream Go 1.26.12 | `fips140=on` |
+| Lab SLES 15 SP7 `apptainer-site` | Upstream Go 1.26.12 | `fips140=on` |
+
+All three recorded `GOFIPS140=v1.0.0-c2097c7c`. The EPEL RPM passed the package signature and digest check. Its SHA-256 was `12c3dced22270b2af8a1169cec939e754c9d9946f52ae8d19efda07a19ae6bcf`. The installed EPEL CLI and starter matched the files in that RPM. The two site RPMs were unsigned.
+
+In the disconnected AlmaLinux 9 environment the [vendor simulation](RPM-FIPS.md#optional-disconnected-lab-rehearsal) used the same Red Hat Go 1.27.4 patch as the EPEL binaries. The native probe reported inactive on the ordinary kernel and active under the vendor's positive host-detection test. It returned the expected SHA-256 for `abc`. Under simulation the installed CLI reported `1.6.1-1.el9` and non-setuid mode. The normal site gate rejected the simulation override in a separate negative test. The probe measures its own process. The rehearsal did not exercise the starter inside an image or demonstrate which provider the CLI actually used for a cryptographic operation.
+
 ## Enterprise Linux and SUSE package builds
 
 On 29 December we used separate clean [Red Hat UBI 9](https://developers.redhat.com/articles/ubi-faq) and [SUSE Linux Enterprise 15 SP7 base images](https://registry.suse.com/repositories/suse-sle15sp7). An administrator provisioned build tools from each base's own repositories. Each offline build ran as UID 1001 with zero effective capabilities, no network, no FUSE device and no previous Apptainer installation. The kernel did not expose the FIPS flag. These lab-only builds kept the Go probe and binary checks enabled with upstream Go 1.26.12. The results cannot establish a site's FIPS approval, vendor Go behavior, or policy on physical Cray nodes.

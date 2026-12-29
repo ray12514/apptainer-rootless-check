@@ -10,8 +10,10 @@ import (
 
 func main() {
 	enabled, version := fips140.Enabled(), fips140.Version()
-	fmt.Printf("go_fips_enabled=%t module=%s sha256=%x\n", enabled, version, sha256.Sum256([]byte("abc")))
-	if !enabled || version != "v1.0.0" {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("abc")))
+	fmt.Printf("go_fips_enabled=%t module=%s sha256=%s\n", enabled, version, digest)
+	if !enabled || version != "v1.0.0" ||
+		digest != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
 		os.Exit(1)
 	}
 }

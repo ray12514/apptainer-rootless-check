@@ -58,7 +58,8 @@ echo 'PASS selected image reporting and incomplete runs'
 for host in first second; do
     printf 'stage=assess-compute host=%s utc=07\nassessment=direct-runtime result=BLOCKED note=test\nPASS assess-compute\n' "$host" > "$WORK/logs/$host"
 done
-printf 'stage=assess-build host=builder utc=08\nassessment=source-build result=CANDIDATE note=test\nPASS assess-build\n' > "$WORK/logs/build-scan"
+printf 'stage=assess-build host=builder utc=08\nassessment=source-build result=CANDIDATE note=test\nassessment_actions=local\naction=go-compiler owner=USER_SPACE note=module\nPASS assess-build\n' > "$WORK/logs/build-scan"
+printf 'stage=rpm-fips-installed host=first utc=09\nrpm_profile=redhat-native-auto component=cli\nPASS rpm-fips-installed\n' > "$WORK/logs/crypto"
 printf 'stage=packages host=first utc=09\nFAIL packages (exit 1)\n' > "$WORK/logs/packages"
 printf 'stage=research-2 host=first utc=10\nresearch_sif_sha256=%s\nPASS research-2\n' "$other" > "$WORK/logs/other"
 RESEARCH_SHA256=$sha python3 -I -S src/status.py "$WORK" "$WORK/sif" "$sha" > "$WORK/current"
@@ -72,6 +73,9 @@ brief=$(sed -n 's/^Private review draft //p' "$WORK/current")
 grep -Fq 'Two-node LAMMPS | PASS' "$brief"
 grep -Fq 'Paired two-node MPI | UNTESTED' "$brief"
 grep -Fq 'Repository inventory | UNKNOWN' "$brief"
+grep -Fq 'build builder | — | — | — | go-compiler' "$brief"
+grep -Fq 'Installed RPM crypto metadata | METADATA MATCH' "$brief"
+grep -Fq 'Runtime activation and approval are untested' "$WORK/current"
 echo 'PASS per-host findings, unknown repository and independent research selection'
 
 source scripts/compare.sh

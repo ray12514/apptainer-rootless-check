@@ -51,6 +51,8 @@ Look for `PASS host`. This checks host FIPS mode, user and mount namespaces, FUS
 
 ## 4 Select Go
 
+On an older system start with [HISTORY.md — first survey](HISTORY.md#first-survey-on-an-older-system). Check `path_go=`, `selected_go=` and, where available, `reference_build_go=` before replacing anything. The last field describes the compiler recorded in the existing executable.
+
 Use the site's approved Go 1.26.10 or newer if available. Check the loaded version with `go version` and proceed to step 5.
 
 If you need Go and your site approves the upstream Linux x86_64 toolchain, this optional block downloads Go 1.26.12 from Google, verifies the archive and selects it for this session.
@@ -340,6 +342,7 @@ git pull --ff-only &&
 The first check compiles a small probe and prints the relevant Go build settings. It needs no new dependency downloads. The full verification runs only if that check passes.
 
 - **Red Hat Go 1.26** can use OpenSSL. Look for `fips_backend=redhat-openssl openssl_fips_enabled=true` and `PASS fips`. In this case `go_native_fips_enabled=false` is expected. The module version alone says which Go code was built.
+- **Red Hat Go 1.27** uses the native module with automatic host detection. Expect `checking_fips_backend=redhat-native-auto` and `go_fips_enabled=true module=v1.0.0` on the approved FIPS host. A false native result here requires investigation. Keep all test overrides out of the site environment.
 - **Upstream Go** must still show `go_fips_enabled=true module=v1.0.0` and `PASS fips`.
 - **After `PASS verify`**, resume [step 5](#5-verify-and-build) at `./check build`. The kit also checks the installed CLI and starter.
 - **If either check fails**, stop. Keep host FIPS enabled and leave `GODEBUG` and `GOLANG_FIPS` alone. Share only the `checking_fips_backend=`, `fips_backend=`, `sha256_provider=` and first error lines that appear, with any site paths removed. See [what the checks measure](SITE.md#fips-evidence-and-the-go-toolchain).

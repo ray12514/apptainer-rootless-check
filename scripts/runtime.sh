@@ -10,13 +10,40 @@ runtime_helpers() {
     fi
 }
 
-runtime_checks() {
+# One set of non-mutating tests for the host survey and actual workload gates.
+# Probe the kernel and device independently of the selected filesystem helpers.
+probe_namespaces() {
+    if ! type -P unshare >/dev/null; then
+        echo "namespace_probe=missing-tool"
+        return 1
+    fi
+    if unshare -Ur -m true; then
+        echo "namespace_probe=ok"
+        echo "User and mount namespace probe passed"
+        return 0
+    fi
+    echo "namespace_probe=failed"
+    echo "Cannot create a root-mapped user and mount namespace here"
+    return 1
+}
+
+probe_fuse_device() {
+    if [[ ! -c /dev/fuse ]]; then
+        echo "fuse_device=absent"
+    elif (exec 3<>/dev/fuse); then
+        echo "fuse_device=ok"
+        echo "Opened /dev/fuse"
+        return 0
+    else
+        echo "fuse_device=unavailable"
+    fi
+    echo "Cannot open /dev/fuse for the SIF mount test"
+    return 1
+}
+
+probe_runtime_tools() {
     local bad=0
     runtime_helpers
-    if unshare -Ur -m true; then echo "User and mount namespace probe passed"
-    else echo "Cannot create a root-mapped user and mount namespace here"; bad=1; fi
-    if [[ -c /dev/fuse ]] && (exec 3<>/dev/fuse); then echo "Opened /dev/fuse"
-    else echo "Cannot open /dev/fuse for the SIF mount test"; bad=1; fi
     if ! command -v squashfuse_ll && ! command -v squashfuse; then
         echo "Load squashfuse_ll or squashfuse for direct SIF mounting"; bad=1
     fi
@@ -26,7 +53,15 @@ runtime_checks() {
     if [[ ${runtime_role:-user} == user && ${OVERLAY_MODE:-auto} == driver ]] && ! command -v fuse-overlayfs; then
         echo "Load fuse-overlayfs to use OVERLAY_MODE=driver"; bad=1
     fi
-    (( bad == 0 )) || die "Runtime prerequisites missing on $(uname -n). Check site policy and modules."
+    (( bad == 0 )) || die "Check the filesystem helpers and modules on $(uname -n)."
+}
+
+runtime_checks() {
+    local failed_probe=0
+    probe_namespaces || failed_probe=1
+    probe_fuse_device || failed_probe=1
+    probe_runtime_tools
+    (( failed_probe == 0 )) || die "Runtime prerequisites missing on $(uname -n). Check site policy and modules."
 }
 
 verify_install() {
