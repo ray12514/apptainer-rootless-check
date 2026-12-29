@@ -1,6 +1,12 @@
 # What the Linux rehearsal established
 
-**28 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
+**28–29 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
+
+## Build without system libseccomp development files
+
+On 29 December the compiler reproduced `seccomp.h: No such file or directory`. The system Apptainer was available and `pkg-config` could not find libseccomp. UID 1001 built a private static libseccomp 2.6.2. Apptainer 1.6.1 then configured with `libseccomp+headers... yes`, passed the installation checks, built a SIF and matched the system runtime in `./check login`. Neither the CLI nor the starter required a shared libseccomp at runtime.
+
+The first library build had a locally compiled `gperf` available. A separate [two-archive run](START-HERE.md#fix-a-missing-seccomph) used only the Apptainer and libseccomp releases, with no network access or `gperf` available. It passed `./check seccomp` and `./check verify`. The two static libraries were byte-identical after removing debug information. Apptainer's vendored Go bindings linked to the second library and correctly resolved the `read` syscall. Both runs used Go 1.26.12 and the lab-only `REQUIRE_HOST_FIPS=0` setting because the VM lacked the host flag.
 
 ## Login check from the browser instructions
 
