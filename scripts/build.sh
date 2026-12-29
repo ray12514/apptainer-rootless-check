@@ -1,4 +1,29 @@
 # shellcheck shell=bash
+# On login hosts the site may mount /tmp noexec. Keep compiler scratch
+# separate from WORK, which contains the existing installation and evidence.
+prepare_build_tmp() {
+    local base=${BUILD_TMPDIR:-}
+    if [[ -z $base ]]; then
+        [[ -z ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]] || return 0
+        base=${WORKDIR:-}
+    fi
+    [[ -n $base ]] || return 0
+    [[ $base =~ ^/[a-zA-Z0-9_./+-]+$ && -d $base && -w $base && -x $base ]] ||
+        die "Choose an existing writable absolute WORKDIR or BUILD_TMPDIR without spaces. Got $base"
+    stage_tmp=$(mktemp -d -- "$base/apptainer-tmp.XXXXXXXX") ||
+        die "Cannot create private build scratch under $base."
+    # The stage runs in the left side of check's logging pipeline. Remove
+    # only our test file and the empty directory, never the parent or WORK.
+    trap 'rm -f -- "$stage_tmp/exec-test"; rmdir -- "$stage_tmp" || echo "Review leftover build files in $stage_tmp"' EXIT
+    export TMPDIR=$stage_tmp GOTMPDIR=$stage_tmp APPTAINER_TMPDIR=$stage_tmp
+    export TMP=$stage_tmp TEMP=$stage_tmp
+    printf 'build_tmp=%s\n' "$stage_tmp"
+    cp "$(type -P true)" "$stage_tmp/exec-test" || die "Cannot prepare an execution test under $base."
+    "$stage_tmp/exec-test" ||
+        die "Cannot execute in $base. Choose an executable BUILD_TMPDIR or use a compute allocation."
+    printf 'build_tmp_exec=ok\n'
+}
+
 host_policy() {
     local mode=unknown
     if [[ -r /proc/sys/crypto/fips_enabled ]]; then mode=$(cat /proc/sys/crypto/fips_enabled); fi
@@ -67,7 +92,7 @@ prepare_go() {
     [[ $gv =~ ^go([0-9]+)\.([0-9]+)\.([0-9]+)($|[-+ ]) ]] || die "Unrecognized Go release $gv"
     (( BASH_REMATCH[1] > 1 || BASH_REMATCH[2] > 26 || (BASH_REMATCH[2] == 26 && BASH_REMATCH[3] >= 10) )) ||
         die "Apptainer $VERSION requires at least Go 1.26.10"
-    go env -json GOARCH GOOS GOROOT GOEXPERIMENT GOFIPS140 CGO_ENABLED CC
+    go env -json GOARCH GOOS GOROOT GOTMPDIR GOEXPERIMENT GOFIPS140 CGO_ENABLED CC
     [[ $(go env CGO_ENABLED) == 1 ]] || die "Use a native Go toolchain with cgo enabled."
 }
 

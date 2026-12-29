@@ -36,9 +36,17 @@ The kit reruns the hashed probe on each execution host. It measures its own proc
 
 The host gate reads `/proc/sys/crypto/fips_enabled` and checks `fips-mode-setup --check` when present. It records available crypto-policy and OpenSSL version information. Review the corresponding [RHEL guidance](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/security_hardening/switching-rhel-to-fips-mode_security-hardening) or [SUSE hardening guidance](https://documentation.suse.com/compliance/all/pdf/article-stig_en.pdf) for the exact OS release. Python, its OpenSSL provider, the container image and any extra libraries require their own review. The small Python image copies runtime files for a functional test and does not reproduce vendor FIPS provisioning.
 
+## Temporary storage
+
+On a login host, an exported `WORKDIR` selects the parent for temporary build files. See [Build with WORKDIR](START-HERE.md#build-with-workdir) for the retry commands. This keeps the installation, cached Go files, private libseccomp, images and logs in the existing `WORK`. Changing `WORK` starts a separate build.
+
+Verification, the FIPS check, compilations, image creation and the local build comparison create a private `apptainer-tmp.XXXXXXXX` folder under the selected parent. The kit executes a test binary there, then uses that directory for `TMPDIR`, `GOTMPDIR`, `APPTAINER_TMPDIR`, `TMP` and `TEMP` inside that command. It removes the directory when empty. If a tool leaves files behind, the log identifies their directory for review.
+
+With no `WORKDIR` or inside a Slurm or PBS allocation, the kit preserves the existing temporary directory settings. To explicitly select an existing executable parent for builds on any host, set `BUILD_TMPDIR` in `site.local.sh`. Prefer node-local storage for image assembly where available. Some shared filesystems limit overlay or ownership operations. The [installation guide](https://apptainer.org/docs/admin/main/installation.html) covers these limits.
+
 ## Images and filesystems
 
-Use private executable shared storage mounted at the same absolute path across all nodes. `WORK` is created with private permissions. A setgid parent directory is supported. Keep `TMPDIR` and `APPTAINER_TMPDIR` on writable node-local storage, particularly on NFS, GPFS or Lustre. The [installation guide](https://apptainer.org/docs/admin/main/installation.html) explains overlay limitations. No registry calls or concurrent pulls are needed on compute nodes.
+Use private executable shared storage mounted at the same absolute path across all nodes. `WORK` is created with private permissions. A setgid parent directory is supported. No registry calls or concurrent pulls are needed on compute nodes.
 
 The kit creates new images and installation prefixes. It refuses to overwrite an existing one. For another attempt use a fresh `WORK`. Keep the self-generated test images private. They contain host tools and libraries. If the site requires an approved image, supply an absolute `SIF` and its trusted lowercase SHA-256 in `SIF_SHA256`. That image needs `/bin/sh`, `id`, `readlink`, `cat` and optionally `python3`, plus user bind support for `/proof` and `/mpi`. Supply a compatible MPI runtime or explicit library binds for a custom SIF.
 

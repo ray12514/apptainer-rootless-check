@@ -17,6 +17,35 @@ for f in check scripts/*.sh jobs/* tests/*.sh site.example.sh; do bash -n "$f"; 
 ./check help >/dev/null
 expect_failure ./check invalid
 expect_failure ./check fetch --bad
+# Login scratch is private and per invocation. It must never replace WORK,
+# delete surrounding files, or leak into subsequent scheduler commands.
+(
+    unset SLURM_JOB_ID PBS_JOBID WORKDIR BUILD_TMPDIR
+    export TMPDIR=/tmp GOTMPDIR=/tmp APPTAINER_TMPDIR=/tmp
+    prepare_build_tmp
+    [[ $TMPDIR == /tmp ]]
+    export WORKDIR=$WORK/project
+    mkdir "$WORKDIR"
+    echo keep > "$WORKDIR/keep"
+    (
+        prepare_build_tmp
+        [[ $TMPDIR == "$WORKDIR"/apptainer-tmp.* && $GOTMPDIR == "$TMPDIR" && $APPTAINER_TMPDIR == "$TMPDIR" ]]
+        [[ $TEMP == "$TMPDIR" && $TMP == "$TMPDIR" && -x $TMPDIR/exec-test ]]
+        [[ $(LC_ALL=C ls -ld "$TMPDIR") == drwx------* || $(LC_ALL=C ls -ld "$TMPDIR") == drwx--S---* ]]
+        bash -c '[[ $TMPDIR == "$GOTMPDIR" && $TMPDIR == "$APPTAINER_TMPDIR" ]]'
+        echo "$TMPDIR" > "$WORK/chosen"
+    )
+    [[ ! -e $(cat "$WORK/chosen") && $(cat "$WORKDIR/keep") == keep && $TMPDIR == /tmp ]]
+    SLURM_JOB_ID=42 prepare_build_tmp
+    PBS_JOBID=42 prepare_build_tmp
+    [[ $TMPDIR == /tmp && $GOTMPDIR == /tmp && $APPTAINER_TMPDIR == /tmp ]]
+    if (WORKDIR=$WORK/missing prepare_build_tmp) >/dev/null 2>&1; then die "Missing scratch accepted"; fi
+    (
+        export SLURM_JOB_ID=42 BUILD_TMPDIR=$WORK
+        prepare_build_tmp
+        [[ $TMPDIR == "$WORK"/apptainer-tmp.* ]]
+    )
+)
 # Even without gperf the release build must request only the two GitHub archives.
 (
     fetch() { echo "$1"; }

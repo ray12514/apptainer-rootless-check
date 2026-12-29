@@ -2,6 +2,9 @@
 # Copy to site.local.sh. Use this same configuration on the login node and in jobs.
 # Put the kit and WORK on shared, executable storage. Pick a new WORK per build.
 # export WORK=/shared/scratch/$USER/apptainer-validation-01
+# Login builds automatically use the site's exported WORKDIR for scratch.
+# Optional override for all builds, including Slurm and PBS jobs.
+# export BUILD_TMPDIR=/path/to/existing/executable/scratch
 export REQUIRE_HOST_FIPS=1
 export JOBS=2
 

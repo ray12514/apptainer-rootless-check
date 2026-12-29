@@ -4,7 +4,7 @@ Open this page in your browser and SSH into the target Linux host. **Copy the sh
 
 ## 1 Download the kit and Apptainer
 
-Start in a writable project directory with a few GB free where you can run programs. Use a path without spaces on shared storage if you'll test compute nodes later. The first block needs Git and curl.
+Start in a writable project directory with a few GB free where you can run programs. If your site provides an executable `$WORKDIR`, you can run `cd "$WORKDIR"` before cloning. Use a path without spaces on shared storage if you'll test compute nodes later. The first block needs Git and curl.
 
 ```bash
 git clone https://github.com/ray12514/apptainer-rootless-check.git &&
@@ -53,11 +53,13 @@ To keep that choice across sessions, add `export USE_STAGED_GO=1` to `site.local
 
 ## 5 Verify and build
 
-Run this step where the site allows compilation. Leave `SIF` unset to create a small container. Verification checks the system executable, headers, Go FIPS probe and source hash.
+Run this step where the site allows compilation. Leave `SIF` unset to create a small container. Verification checks the system executable, headers, Go FIPS probe and source hash. On login hosts the kit uses an exported `WORKDIR` for temporary build files when available.
 
 ```bash
 ./check verify
 ```
+
+**If you saw `Permission denied` under `/tmp`**, use [Build with WORKDIR](#build-with-workdir). This also applies to the build and image steps.
 
 **If verification fails on `seccomp.h` or `libseccomp.pc`**, see [Fix a missing seccomp.h](#fix-a-missing-seccomph). You can keep your existing checkout, Go compiler and work directory.
 
@@ -100,6 +102,30 @@ Save [site workload comparisons](README.md#use-the-containers-you-actually-run) 
 ## Without a system installation
 
 Use `./check preflight` in place of `./check verify` and continue with `./check build` and `./check image`. Use `./check smoke` in place of `./check login`. A side-by-side comparison needs a reference installation.
+
+## Build with WORKDIR
+
+For a login host with `/tmp` mounted `noexec`, use the existing kit directory. In a **new** shell, first run `source ./site.local.sh`. Keep your current Go compiler and private libseccomp build.
+
+**If verification or the Apptainer build stopped**, paste this block. It makes the site's existing `$WORKDIR` visible to the kit.
+
+```bash
+git pull --ff-only &&
+export WORKDIR &&
+./check verify
+```
+
+Look for `build_tmp=` under your work directory, `build_tmp_exec=ok` and `PASS verify`. If the path is missing or the check fails, stop. Check that `echo "$WORKDIR"` shows an existing, writable directory where programs can run.
+
+**After `PASS verify`**, if you have not already seen `PASS build`, run this block.
+
+```bash
+./check build
+```
+
+**If you already saw `PASS build` and only the image step failed**, run `git pull --ff-only && export WORKDIR` and retry `./check image`. Keep any existing installation and evidence. The kit refuses to overwrite a previous installation or SIF.
+
+The kit creates a private temporary directory under `$WORKDIR` for each build step. It leaves `WORK`, your site settings and the system mount options unchanged. Jobs use their normal scheduler scratch settings by default. See [temporary storage](SITE.md#temporary-storage) for details.
 
 ## Fix a missing seccomp.h
 

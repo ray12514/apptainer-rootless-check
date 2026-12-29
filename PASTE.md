@@ -121,6 +121,10 @@ main() {
     uname -srmo
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
+    case $stage_name in
+        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test)
+            prepare_build_tmp ;;
+    esac
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
     host_policy
     case $1 in
@@ -193,6 +197,9 @@ cat > 'site.example.sh' <<'END_FILE'
 # Copy to site.local.sh. Use this same configuration on the login node and in jobs.
 # Put the kit and WORK on shared, executable storage. Pick a new WORK per build.
 # export WORK=/shared/scratch/$USER/apptainer-validation-01
+# Login builds automatically use the site's exported WORKDIR for scratch.
+# Optional override for all builds, including Slurm and PBS jobs.
+# export BUILD_TMPDIR=/path/to/existing/executable/scratch
 export REQUIRE_HOST_FIPS=1
 export JOBS=2
 
@@ -299,6 +306,31 @@ stage() {
 END_FILE
 cat > 'scripts/build.sh' <<'END_FILE'
 # shellcheck shell=bash
+# On login hosts the site may mount /tmp noexec. Keep compiler scratch
+# separate from WORK, which contains the existing installation and evidence.
+prepare_build_tmp() {
+    local base=${BUILD_TMPDIR:-}
+    if [[ -z $base ]]; then
+        [[ -z ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]] || return 0
+        base=${WORKDIR:-}
+    fi
+    [[ -n $base ]] || return 0
+    [[ $base =~ ^/[a-zA-Z0-9_./+-]+$ && -d $base && -w $base && -x $base ]] ||
+        die "Choose an existing writable absolute WORKDIR or BUILD_TMPDIR without spaces. Got $base"
+    stage_tmp=$(mktemp -d -- "$base/apptainer-tmp.XXXXXXXX") ||
+        die "Cannot create private build scratch under $base."
+    # The stage runs in the left side of check's logging pipeline. Remove
+    # only our test file and the empty directory, never the parent or WORK.
+    trap 'rm -f -- "$stage_tmp/exec-test"; rmdir -- "$stage_tmp" || echo "Review leftover build files in $stage_tmp"' EXIT
+    export TMPDIR=$stage_tmp GOTMPDIR=$stage_tmp APPTAINER_TMPDIR=$stage_tmp
+    export TMP=$stage_tmp TEMP=$stage_tmp
+    printf 'build_tmp=%s\n' "$stage_tmp"
+    cp "$(type -P true)" "$stage_tmp/exec-test" || die "Cannot prepare an execution test under $base."
+    "$stage_tmp/exec-test" ||
+        die "Cannot execute in $base. Choose an executable BUILD_TMPDIR or use a compute allocation."
+    printf 'build_tmp_exec=ok\n'
+}
+
 host_policy() {
     local mode=unknown
     if [[ -r /proc/sys/crypto/fips_enabled ]]; then mode=$(cat /proc/sys/crypto/fips_enabled); fi
@@ -367,7 +399,7 @@ prepare_go() {
     [[ $gv =~ ^go([0-9]+)\.([0-9]+)\.([0-9]+)($|[-+ ]) ]] || die "Unrecognized Go release $gv"
     (( BASH_REMATCH[1] > 1 || BASH_REMATCH[2] > 26 || (BASH_REMATCH[2] == 26 && BASH_REMATCH[3] >= 10) )) ||
         die "Apptainer $VERSION requires at least Go 1.26.10"
-    go env -json GOARCH GOOS GOROOT GOEXPERIMENT GOFIPS140 CGO_ENABLED CC
+    go env -json GOARCH GOOS GOROOT GOTMPDIR GOEXPERIMENT GOFIPS140 CGO_ENABLED CC
     [[ $(go env CGO_ENABLED) == 1 ]] || die "Use a native Go toolchain with cgo enabled."
 }
 
@@ -1463,11 +1495,11 @@ fi
 END_FILE
 sha256sum -c <<'END_HASHES'
 4aab248eb6f748a93d1ee83a140f82559ab8025bd9b43cf3d391cbcd205670bc  .gitignore
-f089663381fc6eb1653d3a3fc86dd4aa0ebed9ef60819b7025fb408474e4794c  check
-ef2e15986c3b3a41685ac48fd42e89d472bca5c5d3edfbf01bc6e17d0176b16d  site.example.sh
+967ac5ccc3452db237e925e2898bbe7e3ba3a93fc92e3805b32685e98337a7a0  check
+20357a2371d56efd5e2ff5d6ff44348300a2cbf25fbcaccc7953eb639c1549d3  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
 b0fe86028c8a92a5969fb2776bd5f1504b57edf7f0cd81fdee782d1cf2f07be8  scripts/release.sh
-34f5f8fa457370a69105efb4fa41100582f8f0a0a5ceadcbac89720cd9a416e6  scripts/build.sh
+a1e9ad5b62f3abd06cc8dffc7429369540c57ea60c814ec629b39f0b1c13b99a  scripts/build.sh
 97fba7c51224f7e56d79b0e336eab3d392698175ed2dea97f0ab92514e95cf54  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
 ac56cfcbf961bf59d0629d2be89a1c4b3045bf181da2c389d53effc1e7fb9c9d  scripts/mpi.sh

@@ -10,6 +10,8 @@ cd apptainer-rootless-check &&
 
 When you see `Verified`, **[continue at step 2](START-HERE.md#2-load-your-site-environment)** to check your host and build as a regular user. Stop after image creation or run `./check login` to compare both installations on the same host with the same SIF. Save compute testing for later.
 
+If you see `Permission denied` under `/tmp`, [build with WORKDIR](START-HERE.md#build-with-workdir) from the same checkout.
+
 If `./check verify` stops at `seccomp.h: No such file or directory`, [build the missing libseccomp development files without sudo](START-HERE.md#fix-a-missing-seccomph).
 
 If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FIPS provider and retry](START-HERE.md#check-go-fips). The kit recognizes the Red Hat Go 1.26 OpenSSL backend.

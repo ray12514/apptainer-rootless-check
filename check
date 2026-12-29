@@ -78,6 +78,10 @@ main() {
     uname -srmo
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
+    case $stage_name in
+        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test)
+            prepare_build_tmp ;;
+    esac
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
     host_policy
     case $1 in
