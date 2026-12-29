@@ -4,7 +4,7 @@ First run the [ordinary MPI tests](FLEET.md#automated-compute-checks). They esta
 
 ## Test one unchanged image across systems
 
-**Planned portability demonstration.** Can a user extend a shared base once, then take that same application SIF to a second machine and run at native MPI performance? Keep the current [RPM discovery](RPM-DISCOVERY.md) separate. Leave an active trial's image choices, settings and modules alone.
+Use the [fleet runbook](README.md#run-one-application-image-across-sites) for a single application SIF, Python installation, MPI collectives and cross-site reporting. The extended LAMMPS tests below address a separate question about the application and its performance. Leave the original login trial's settings unchanged.
 
 | Build once | Supply at each site | Verify during the job |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ With a compatible dynamic executable, the site MPI library can replace the image
 3. Run the [LAMMPS calculation](#submit-the-calculation) with the in-image `LAMMPS_BIN`. Leave `LAMMPS_HOST_BIN` unset. Compare energies across sites as well as across Apptainer runtimes. Record one result per site, runtime and placement, including the site MPI version and evidence of the transport used.
 4. Report portability, interconnect selection, performance and site security review separately. Repeat native and container measurements under comparable placement and load before making a performance claim.
 
-The existing research test checks the application SIF, rank placement and LAMMPS result for a site. The existing Python test exercises a separate fixture. The shared-image Python collective, cross-site comparison and fabric confirmation remain planned work.
+The fleet report links the shared-image Python and MPI results to the selected runtime at each site. The research test keeps its own LAMMPS evidence. Confirm the fabric and performance separately.
 
 ## Pick the site profile
 

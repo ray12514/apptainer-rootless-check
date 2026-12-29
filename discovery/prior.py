@@ -151,7 +151,7 @@ def source_history(work, uid, date):
         return None
     rows = set(content(work / "installation.sha256").splitlines())
     for path in sorted((work / "logs").glob("*-build-*"), reverse=True):
-        if not re.fullmatch(r"\d{8}T\d{6}Z-build" + SUFFIX, path.name):
+        if not re.fullmatch(r"\d{8}T\d{6}Z-build-[A-Za-z0-9]{8}", path.name):
             continue
         log = content(path)
         start = re.match(r"stage=build host=\S+ uid=(\d+) utc=(\S+)\n", log)
@@ -220,6 +220,7 @@ def native(work, trial, prior, f, result):
         return
     require(len(built) == 1)
     date, folder, n = max(runs, key=lambda run: run[0])
+    result["measured_utc"] = date
     require(sum(run[0] == date for run in runs) == 1 and date >= f["start_utc"], "Ambiguous native run")
     if n["host"] != f["host"]:
         result["notes"].append("The native rerun used a different host with the same pinned images.")
@@ -231,6 +232,7 @@ def native(work, trial, prior, f, result):
             require("runtime=user executable=" + str(base / "install/bin/apptainer") in log.splitlines())
         image["build"] = lane(n[kind], log, image["sha256"], f["uid"], kind,
                               "1.6.1", cli, built[0], "redhat-native-auto")
+        image["build"]["starter_sha256"] = content(base / "install/libexec/apptainer/bin/starter", True)
     require(n["native_in_plain"] in ("PASS", "FAIL"))
     if n["native_in_plain"] == "PASS":
         inside = content(folder / "native_in_plain.log").splitlines()
@@ -346,7 +348,8 @@ def load(work):
             image[label] = lane(f[tag], log, sha, uid, kind, f[field + "_version"], f[digest],
                                 f.get(field + "_go", ""), provider)
         image["rpm"].update(rpm_source="EPEL 9" if f["candidate_sha256"] == EPEL else "local",
-                            rpm_sha256=f["candidate_sha256"])
+                            rpm_sha256=f["candidate_sha256"], starter_sha256=f["candidate_starter_sha256"])
+        image["build"]["starter_sha256"] = content(work / "install/libexec/apptainer/bin/starter", True)
         nevra = f.get("candidate_nevra", "")
         if re.fullmatch(r"apptainer-\d{1,3}:\d+\.\d+\.\d+-[0-9.]+(?:el[0-9_]+\.)?" +
                         re.escape(f["arch"]), nevra):

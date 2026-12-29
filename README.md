@@ -1,6 +1,6 @@
 # Apptainer across HPC systems
 
-**Use this README as the runbook on every machine.** The question is whether a user can run the distribution package and a private non-setuid build on the same FIPS-enabled host, with the installed Apptainer as the baseline. Each result describes a specific executable, configuration, image and node class.
+**Use this README as the runbook on every machine.** First compare the installed Apptainer, a signed distribution package and a private non-setuid build on each FIPS-enabled host. Then take one unchanged application image across the fleet and test Python and MPI with each runtime.
 
 | Phase | What runs | What it establishes |
 | --- | --- | --- |
@@ -8,7 +8,13 @@
 | 2. Distribution RPM | A signed package extracted into private storage | Whether those packaged binaries run here without rebuilding them |
 | 3. Our build | Apptainer 1.6.1 built from verified source in a fresh private prefix | Whether the account can build it and run the identical workload |
 
-The same SIF and launch checks apply to all three. A missing compiler, unavailable package or absent system installation leaves its own result visible. No sudo, system RPM transaction or batch submission occurs. The standard output is **one private `fleet-results/REPORT.md`** plus a portable JSON record per trial.
+The same login image and checks apply to all three. Missing inputs stay visible. The kit uses no sudo, changes no system packages and submits no jobs. Use **one alias per real system** throughout.
+
+1. [Continue a saved comparison](#continue-an-existing-three-way-comparison) or [run a new one](#run-on-a-new-system) on each login host.
+2. [Test one application image](#run-one-application-image-across-sites) on the hosts and in compute allocations. You can collect the login evidence first and add these tests later.
+3. [Collect results across systems](#collect-results-across-systems) on one reporting machine. Read **`fleet-results/SUMMARY.md`** for the conclusions and **`fleet-results/REPORT.md`** for the underlying evidence.
+
+The GitHub commands below are for a connected proof of concept. For internal GitLab and staged inputs, use [the internal workflow](#use-an-internal-copy).
 
 ## Continue an existing three-way comparison
 
@@ -78,21 +84,61 @@ export WORKDIR &&
 
 The kit records the initial inventory, checks the host FIPS flag, tests the system and the RPM, then builds and tests our copy. The first usable builder can assemble the control SIF. If a later builder supplies the image, the kit retries any earlier phase blocked only by image creation. The source build itself has no dependency on an installed Apptainer. The kit preserves all earlier work directories. A nonzero exit can indicate a partial run with usable records. Read the printed table and the named private logs.
 
-## Combine the results
+## Collect results across systems
 
-Use one checkout on an approved reporting machine. Transfer only the desired JSON files from each machine's `fleet-results/` directory using your normal internal transfer method. Keep the original filenames and site aliases. The files contain software versions, hashes and test results. Keep them private. Never put them in the public repository.
+**No machine discovers the others.** Run the tests in each site's terminal. Those commands save private JSON records in that checkout's `fleet-results/`. Choose **one** reporting checkout on a machine you already use for internal transfers. It needs Bash and Python 3.6+, with no Apptainer requirement. Pick one of the two ways below to get the records there.
+
+### Option A — files only
+
+Use this when systems cannot SSH to one another. On the reporting machine, from the kit directory, create the destination once.
 
 ```bash
 mkdir -p -m 700 fleet-results
 ```
 
-After placing the JSON files there, run this offline.
+Copy the `fleet-results/*.json` files from each site into that directory using your usual file transfer or shared storage. Preserve their names. Include the login record for each application test. Skip logs, configuration, images and generated reports. Then run this offline on the reporting machine.
 
 ```bash
 ./fleet report
 ```
 
-Open **`fleet-results/REPORT.md`**. The report combines all records in that directory, checks their digests and removes identical copies. To select particular runs, pass their JSON paths after `./fleet report`. A checksum detects accidental changes. It cannot authenticate a file's sender. Raw logs, full paths and the original binaries remain on each machine.
+### Option B — pull saved records over SSH
+
+Use an existing gateway or workstation **that can already reach the login hosts**. Each connection starts there. A site never needs access to another site. Use your existing OpenSSH aliases, authentication and jump-host settings. Known host keys and a working remote `python3` are required. No credentials belong in this file.
+
+On the reporting machine only, replace the sample aliases and paths first. The left-hand labels must match the aliases used for the tests. Each `directory` is the remote kit directory, absolute or relative to your remote home. Omit `~/` and the trailing `fleet-results`.
+
+```bash
+umask 077
+if [[ ! -e fleet.local.json ]]; then
+    cat > fleet.local.json <<'JSON'
+{
+  "sites": {
+    "site01": {"ssh": "first-login", "directory": "apptainer-rootless-check"},
+    "site02": {"ssh": "second-login", "directory": "projects/apptainer-rootless-check"}
+  }
+}
+JSON
+fi
+./fleet gather --plan
+```
+
+The preview opens no connections. Once the mapping is right, pull and regenerate both reports.
+
+```bash
+./fleet gather --pull
+```
+
+Retry one site with `./fleet gather --pull site02`. The collector runs a small read-only Python reader over SSH at each selected site. It retrieves matching JSON records only. It does not distribute the kit, transfer the SIF, run tests or request allocations. It limits each site to 120 seconds, 64 records and 4 MiB per pull. For larger histories, use file transfer.
+
+### Read the results
+
+| Private output | What to look for |
+| --- | --- |
+| `fleet-results/SUMMARY.md` | Latest login comparison per alias, which packages ran without a rebuild, where results diverged and how many systems demonstrated the same application image. |
+| `fleet-results/REPORT.md` | Every trial, OS, host FIPS flag, prerequisites, package and source identities, embedded Go and crypto profiles, image hashes, original failures, rebuilds, application attempts and collection status. |
+
+The reporter checks digests and removes identical copies. It never contacts a host. File checksums detect changes but cannot identify the sender. A manually assembled report counts only supplied sites. A pull also lists pending sites, errors and incomplete transfers in `gather-status.tsv`. Previously retrieved results stay visible as history if the latest pull failed. Retrying another site preserves that status. A fresh pull still describes the **original test date**. A tie between conflicting results needs a new measurement. For a separate file-only analysis use a separate reporting checkout.
 
 | RPM vs our build | Meaning on one image |
 | --- | --- |
@@ -102,7 +148,74 @@ Open **`fleet-results/REPORT.md`**. The report combines all records in that dire
 | MIXED | Different hosts or unconfirmed or different overlay selections limit the comparison. |
 | OPEN | A phase was blocked or untested. |
 
-The system column stays independent. The report retains a failed original build when a native rebuild succeeds. Compare full SIF digests across sites. Two locally generated plain images use the same recipe but may contain different host libraries. This login report covers the specified workload. Python installs, single-node and two-node MPI, fabric use and LAMMPS need separate measurements.
+The system column stays independent. A plain control built separately on each site may contain different host libraries. Even a login MATCH everywhere cannot establish that one application traveled between systems.
+
+## Run one application image across sites
+
+**Build once, transfer the finished SIF, then run the identical file everywhere.** The small login proof lacks Python and MPI. Use a trusted application SIF with CPython 3.10+, SSL, and `mpi4py` available to `python3 -I` with a compatible MPI runtime. Use the same kit revision for the application tests at all sites. Keep the kit, work directory, selected executable and SIF at paths accessible from the allocated nodes.
+
+<details>
+<summary>Optional one-time offline build from a local MPICH base</summary>
+
+Use [examples/portable.def](examples/portable.def) on one Linux builder that supports user-space definition builds with fakeroot. This can require additional UID mapping support beyond the login proof. Start from a trusted local base that already has compatible dynamic MPICH, CPython, SSL and venv. Use a CPU target and a [supported MPICH ABI](https://www.mpich.org/abi/) common to the intended hosts. Stage the pinned pip wheel and one compatible, trusted mpi4py wheel in `dist/`. Supply the original wheel filename and independently obtained digest. Set `APP` to the chosen builder's absolute Apptainer path. Verify the base image before use.
+
+```bash
+"$APP" build --fakeroot --disable-cache \
+  --build-arg "base=$BASE_SIF" --build-arg "wheels=$PWD/dist" \
+  --build-arg "mpi4py_wheel=$MPI4PY_WHEEL" --build-arg "mpi4py_sha256=$MPI4PY_SHA256" \
+  "$PWD/portable.sif" examples/portable.def &&
+sha256sum portable.sif
+```
+
+Keep that digest in the internal image record. Distribute the final SIF through shared storage or your file transfer service, independently of Git. Use that recorded digest for every copy.
+
+</details>
+
+**On each site**, first complete the login comparison. In the kit directory create a private `portable.local.sh` once. Replace these two values. Leave the existing login settings and proof images in place.
+
+```bash
+umask 077
+if [[ ! -e portable.local.sh ]]; then
+    cat > portable.local.sh <<'SH'
+export RESEARCH_SIF=/shared/images/portable.sif
+export RESEARCH_SHA256=replace_with_original_lowercase_sha256
+SH
+fi
+```
+
+**Python and certificates.** Stage the wheels once with `./check fetch --python` on a connected host or use the staged inputs below. The default CA search covers common EL and SUSE paths. If needed set `export CA_BUNDLE=/absolute/path/to/public-ca-bundle.pem` in `portable.local.sh` to use a combined system and DoD trust bundle. The kit binds public certificates read-only. It verifies the pinned wheel and installs and imports `idna` in fresh user storage. The image never changes.
+
+```bash
+./fleet app site01 rpm python
+```
+
+Where HTTPS is permitted, `./fleet app site01 rpm https` also downloads the pinned wheel with certificate and hostname verification. The default endpoint is `files.pythonhosted.org`. For the internal test, set `PORTABLE_WHEEL_URL` in `portable.local.sh` to a direct, credential-free HTTPS URL for the identical `idna-3.22-py3-none-any.whl` on a site mirror. Use an endpoint with a known DoD chain to demonstrate that trust path. Offline installation exercises the certificate file and pip. It does not exercise HTTPS.
+
+**MPI.** The launcher comes from the site. The Python interpreter and mpi4py come from the SIF. If required, set `SRUN_MPI` to the site's Slurm plugin, `MPI_BINDS` to comma-separated `/host/path:/image/path:ro` entries and `MPI_LIBDIRS` to colon-separated in-image library paths in `portable.local.sh`. A site-specific `MPI_LAUNCHER` can select a two-rank launcher or wrapper. Check [MPI and process manager compatibility](https://apptainer.org/docs/user/main/mpi.html). UCX and libfabric cannot make unrelated MPI implementations interchangeable. Treat [HPE SUPS](https://cpe.ext.hpe.com/docs/latest/sups/docs/user/cray-mpich.html) as a separate programming environment from the host OS. Verify the supported launch method and libraries on each system.
+
+From the kit directory, request **one allocation at a time**. These Slurm examples use the default account and partition and run the command in that allocation.
+
+```bash
+salloc --nodes=1 --ntasks=2 --time=00:10:00 ./fleet app site01 rpm one
+```
+
+```bash
+salloc --nodes=2 --ntasks=2 --ntasks-per-node=1 --time=00:10:00 ./fleet app site01 rpm two
+```
+
+For PBS Pro or OpenPBS, request `qsub -I -l select=1:ncpus=2:mpiprocs=2 -l walltime=00:10:00`. Inside the allocation use `cd "$PBS_O_WORKDIR" && ./fleet app site01 rpm one`, then exit. Repeat with `qsub -I -l select=2:ncpus=1:mpiprocs=1 -l place=scatter -l walltime=00:10:00` and `cd "$PBS_O_WORKDIR" && ./fleet app site01 rpm two`. The default PBS launcher is `mpiexec -n 2`.
+
+Replace `site01` at each site. Repeat the same commands with `system` and `build` in place of `rpm` to compare all three. The application runner verifies the executable against the latest login record. If multiple local copies match, set `FLEET_APP` to the exact absolute executable for that role only. Each test writes its own JSON. [Collect again](#collect-results-across-systems) after the jobs.
+
+**What counts as portable?** The summary groups successful offline Python, one-node MPI and two-node MPI by full SIF digest, test digest and runtime role. It requires at least two distinct site aliases. Check the numerator against the entire intended fleet. HTTPS is reported independently. Two ranks must communicate, sum 1 and 2 to 3 and confirm the requested number of hosts. A pair of unrelated single-rank processes fails. The local job log records the MPI library and mapped libraries. Network transport, native performance and LAMMPS need their own measurements.
+
+## Use an internal copy
+
+Keep the generic kit in your internal GitLab. Distribute the same reviewed revision internally. Store private settings, results, logs, images and staged files outside version control. The kit never pushes results. No GitHub remote is required on the systems.
+
+1. On a connected staging host run `./check fetch --seccomp --python`. Add `--go` if using the staged Go option. Transfer the verified source archives and pinned wheels to each kit's `dist/`.
+2. For EPEL 9 x86_64 stage `apptainer-1.6.1-1.el9.x86_64.rpm` and `RPM-GPG-KEY-EPEL-9` in `dist/` or set `FLEET_RPM_DIR` to their directory. For another channel use the local RPM and digest settings above.
+3. Set `export FLEET_OFFLINE=1` before `./fleet run site02` to use staged inputs. It skips the automatic source and EPEL downloads and disables the optional HTTPS test. This setting applies to the fleet workflow. Standalone `./check fetch` is an explicit download command. File-only reporting remains available everywhere.
 
 ## Why the upgrade became difficult
 

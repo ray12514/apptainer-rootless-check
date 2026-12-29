@@ -8,10 +8,16 @@ export ROOT
 die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
 usage() {
     echo 'Usage: ./fleet run SITE | collect SITE | report [record.json ...]'
-    echo 'Read README.md. Only run compiles and launches. No scheduler submissions.'
+    echo '       ./fleet gather [--plan|--pull] [SITE ...]'
+    echo '       ./fleet app SITE system|rpm|build python|https|one|two'
+    echo 'Read README.md. Only gather --pull opens SSH. No scheduler submissions.'
 }
 case ${1:-} in
     report) shift; exec python3 -I -S "$ROOT/discovery/fleet.py" report "$@" ;;
+    gather) shift; exec python3 -I -S "$ROOT/discovery/gather.py" "$@" ;;
+    app)
+        [[ $# == 4 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ &&
+           $3 =~ ^(system|rpm|build)$ && $4 =~ ^(python|https|one|two)$ ]] || { usage >&2; exit 2; } ;;
     run|collect) [[ $# == 2 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ ]] ||
         die "Choose a short site alias using letters, digits, underscores or hyphens." ;;
     help|-h|--help|'') usage; exit ;;
@@ -22,9 +28,12 @@ alias_id=$2
 cd "$ROOT"
 [[ $(uname -s) == Linux && $UID == "$EUID" && $UID != 0 ]] || die "Use an ordinary Linux account."
 if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+if [[ $operation == app && -f portable.local.sh ]]; then source ./portable.local.sh; fi
 set -euo pipefail
 umask 077
 export LC_ALL=C GOTOOLCHAIN=local GOPROXY=off GOWORK=off
+export FLEET_OFFLINE=${FLEET_OFFLINE:-0}
+[[ $FLEET_OFFLINE =~ ^[01]$ ]] || die "Use FLEET_OFFLINE=1 for staged inputs or 0 for connected operation."
 python3 -I -S -c 'import sys; sys.exit(sys.version_info < (3,6))' || die "Use Python 3.6 or newer."
 WORK=${WORK:-$ROOT/work}
 [[ $WORK =~ ^/[a-zA-Z0-9_./+-]+$ ]] || die "Use an absolute WORK path without spaces."
@@ -33,6 +42,14 @@ WORK=$(cd "$WORK" && pwd -P)
 [[ -O $WORK && $(stat -c %a "$WORK") =~ ^[02]?700$ && $WORK =~ ^/[a-zA-Z0-9_./+-]+$ ]] ||
     die "Use an owner-only WORK directory."
 export WORK
+if [[ $operation == app ]]; then
+    [[ ${REQUIRE_HOST_FIPS:-1} == 1 ]] || die "Keep REQUIRE_HOST_FIPS=1 for portable tests."
+    [[ $FLEET_OFFLINE == 0 || $4 != https ]] || die "HTTPS tests are disabled by FLEET_OFFLINE=1."
+    export REQUIRE_HOST_FIPS=1 BUILD_TMPDIR=${BUILD_TMPDIR:-${WORKDIR:-$WORK}}
+    export RESEARCH_SIF RESEARCH_SHA256 FLEET_APP BASELINE_SHA256 OVERLAY_MODE SYSTEM_APPTAINER
+    export CA_BUNDLE MPI_LAUNCHER MPI_BINDS MPI_LIBDIRS SRUN_MPI PORTABLE_WHEEL_URL
+    exec python3 -I -S discovery/application.py "$alias_id" "$3" "$4"
+fi
 session=$(mktemp -d "$WORK/fleet.XXXXXXXX")
 echo "Private evidence $session"
 git rev-parse --verify HEAD > "$session/revision" 2>/dev/null || :
@@ -60,6 +77,9 @@ elif [[ -z ${FLEET_RPM:-} ]]; then
     esac
 fi
 [[ $FLEET_RPM =~ ^(epel9|local|none)$ ]] || die "Use FLEET_RPM=local, epel9 or none."
+if [[ $FLEET_OFFLINE == 1 && $FLEET_RPM == epel9 ]]; then
+    FLEET_RPM_DIR=${FLEET_RPM_DIR:-$ROOT/dist}
+fi
 export FLEET_RPM FLEET_RPM_PATH FLEET_RPM_SHA256 FLEET_RPM_DIR
 export FLEET_BUILD_WORK=$session/source
 mkdir "$FLEET_BUILD_WORK" "$session"/{system,rpm,build}
@@ -99,7 +119,7 @@ build_private() {
     host_policy
     if [[ ${USE_STAGED_GO:-0} == 1 ]]; then extra+=(--go); fi
     if ! pkg-config --atleast-version=2.3.1 libseccomp; then extra+=(--seccomp); fi
-    ./check fetch "${extra[@]}"
+    if [[ $FLEET_OFFLINE == 0 ]]; then ./check fetch "${extra[@]}"; fi
     verify "$ROOT/dist/$ARCHIVE" "$SOURCE_SHA"
     printf '%s\n' "$SOURCE_SHA" > "$session/source-digest"
     if [[ " ${extra[*]} " == *" --seccomp "* ]]; then ./check seccomp; fi

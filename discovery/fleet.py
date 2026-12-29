@@ -1,4 +1,4 @@
-"""Produce one portable receipt per login trial and one offline fleet report."""
+"""Produce private summary and technical reports from login and application records."""
 import hashlib
 import json
 import os
@@ -16,6 +16,8 @@ SITE = r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}"
 ROLES = ("system", "rpm", "build")
 TITLES = {"system": "System", "rpm": "RPM", "build": "Our build", "original": "Original build"}
 SCHEMA = "apptainer-login-v1"
+APPLICATION = "apptainer-application-v1"
+STAGES = ("python", "https", "one", "two")
 STATES = ("PASS", "FAIL", "BLOCKED", "UNTESTED")
 UNKNOWN = "unknown"
 
@@ -140,9 +142,36 @@ def fresh(folder):
 
 
 def validate(record):
-    require(record["schema"] == SCHEMA and re.fullmatch(SITE, record["site"]), "Unknown schema or site alias")
-    require(record["method"] in ("collect", "run"), "Invalid trial origin")
+    require(record["schema"] in (SCHEMA, APPLICATION) and re.fullmatch(SITE, record["site"]), "Unknown schema or site alias")
     datetime.strptime(record["utc"], "%Y-%m-%dT%H:%M:%SZ")
+    if record["schema"] == APPLICATION:
+        require(record.get("wheel_source") in (None, "public", "site mirror"), "Invalid wheel source")
+        require("ca_sha256" not in record or re.fullmatch(HASH, record["ca_sha256"]), "Invalid CA bundle hash")
+        require(record["role"] in ROLES and record["stage"] in STAGES and
+                record["result"] in ("PASS", "FAIL", "BLOCKED"), "Invalid application test")
+        for k in ("parent_sha256", "cli_sha256", "sif_sha256", "test_sha256"):
+            require(re.fullmatch(HASH, record[k]), "Invalid application identity")
+        require(record["overlay"] in ("default", "driver") and record["host_fips"] in ("0", "1", UNKNOWN),
+                "Invalid application settings")
+        expected = (0, 0, 0)
+        if record["result"] == "PASS":
+            require(record["host_fips"] == "1", "Unconfirmed host FIPS flag")
+            if record["stage"] in ("python", "https"):
+                require(re.fullmatch(HASH, record["ca_sha256"]), "Missing CA bundle hash")
+                expected = (1, 0, 0)
+            else:
+                expected = (2 if record["stage"] == "two" else 1, 2, 3)
+        require(tuple(record[k] for k in ("nodes", "ranks", "sum")) == expected, "Unexpected rank or placement evidence")
+        return record
+    require(record["method"] in ("collect", "run"), "Invalid trial origin")
+    require(isinstance(record["os"], str) and isinstance(record["arch"], str), "Invalid OS or architecture")
+    require(isinstance(record.get("settings", {}), dict) and isinstance(record.get("assessment", {}), dict)
+            and all(isinstance(record.get("assessment", {}).get(k, {}), dict) for k in ("checks", "actions"))
+            and isinstance(record.get("notes", []), list)
+            and all(isinstance(n, str) for n in record.get("notes", [])), "Invalid inventory")
+    measured = record.get("measured_utc", record["utc"])
+    datetime.strptime(measured, "%Y-%m-%dT%H:%M:%SZ")
+    require(measured >= record["utc"], "Invalid measurement order")
     require(record["host_fips"] in ("0", "1", UNKNOWN), "Invalid host flag")
     require(isinstance(record["images"], list) and 1 <= len(record["images"]) <= 2, "Invalid image count")
     require(record["source_sha256"] is None or re.fullmatch(HASH, record["source_sha256"]), "Invalid source digest")
@@ -299,11 +328,190 @@ def render(records):
                 "[Red Hat Go 1.26 with the native selection](https://github.com/golang-fips/go/blob/9ebc41617bd7c346e15c7a2238e7619caf736fb5/patches/012-default-fips-snapshot.patch#L142-L186) "
                 "and [the 1.27 native toolchain](https://github.com/golang-fips/go/blob/dda0e0e2dfc2e6dac07c7111c0bba833704da73f/README.md#L15-L33) "
                 "can remove that Go startup dependency. The table tests this behavior for specific packages and images.", "",
-                "This baseline measures login launches. Python package installation, compute placement, MPI, LAMMPS, "
-                "fabric performance and wider feature compatibility require their own workload results."]
+                "The login baseline covers shell launches. The application section reports Python and MPI separately. "
+                "LAMMPS, transport selection and performance require their own workloads."]
     summary += table(identities, "Run and source identities", ["Trial", "UTC", "Method", "Kit revision at export", "Source SHA-256"])
     summary += table(rows, "Image identities", ["SIF SHA-256", "Trials"])
     return "\n".join(summary) + "\n"
+
+
+def latest(records):
+    """Never prefer a pass over a newer failure. Decline distinct tied observations."""
+    if not records:
+        return None
+    when = max(r.get("measured_utc", r["utc"]) for r in records)
+    tied = [r for r in records if r.get("measured_utc", r["utc"]) == when]
+    if len(tied) > 1 and all(r.get("method") == "collect" for r in tied):
+        # Re-exporting the same saved trial after a kit update may add
+        # previously absent starter or source hashes. Never resolve a conflict.
+        def identity(r):
+            clone = json.loads(json.dumps(r))
+            clone.pop("kit", None)
+            clone.pop("source_sha256", None)
+            for image in clone["images"]:
+                for lane in ROLES + ("original",):
+                    image.get(lane, {}).pop("starter_sha256", None)
+            return digest(clone)
+
+        def extra(r):
+            return {(i["kind"], k, i[k]["starter_sha256"]) for i in r["images"]
+                    for k in ROLES + ("original",) if i.get(k, {}).get("starter_sha256")} | (
+                    {("source", r["source_sha256"])} if r["source_sha256"] else set())
+
+        if len({identity(r) for r in tied}) == 1:
+            all_hashes = set().union(*(extra(r) for r in tied))
+            tied = [r for r in tied if extra(r) == all_hashes]
+            if tied:
+                return max(tied, key=digest)
+    return tied[0] if len(tied) == 1 else None
+
+
+def gather_status():
+    rows = {}
+    for line in text(OUT / "gather-status.tsv").splitlines()[1:]:
+        stamp, site, status, added, duplicate, rejected, last = line.split("\t")
+        require(re.fullmatch(SITE, site) and status in ("OK", "PARTIAL", "ERROR", "TIMEOUT", "EMPTY", "STALE", "PENDING"),
+                "Invalid collection status")
+        rows[site] = [site, stamp, status, added, duplicate, rejected, last]
+    return rows
+
+
+def linked(app, parent):
+    if not parent or parent["site"] != app["site"]:
+        return False
+    role = app["role"]
+    choices = {i[role].get("sha256") for i in parent["images"]}
+    overlays = {i[role].get("overlay") for i in parent["images"]}
+    return (choices == {app["cli_sha256"]} and overlays == {app["overlay"]}
+            and app["utc"] >= parent.get("measured_utc", parent["utc"]))
+
+
+def application_tables(apps, logins, current, polls):
+    """Compare by full immutable SIF, workload and runtime role within a baseline."""
+    rounds, rows, environments, downloads = {}, [], [], []
+    for app in sorted(apps, key=lambda x: (x["site"], x["utc"], digest(x))):
+        site, role = app["site"], app["role"]
+        parent = logins.get(app["parent_sha256"])
+        if not linked(app, parent):
+            label = "Unlinked"
+        elif parent is not current.get(site):
+            label = "Older baseline"
+        elif site in polls and polls[site][2] != "OK":
+            label = "Historical only"
+        else:
+            label = "Linked"
+            key = (app["sif_sha256"], app["test_sha256"], role, site)
+            rounds.setdefault(key, {}).setdefault(app["stage"], []).append(app)
+        trial = site + " A" + str(len(rows) + 1)
+        rows.append([trial, app["utc"], role, app["stage"], app["result"], label,
+                     app["sif_sha256"][:12], app["test_sha256"][:12], app["cli_sha256"][:12], app.get("reason", "-")])
+        if app["stage"] in ("one", "two"):
+            environments.append([trial, app.get("os"), app.get("compute_os", "-"), app.get("mpi4py", "-"),
+                                 app.get("mpi_family", "-"), app.get("mpi_version", "-")] +
+                                [str(app[k]) if app["result"] == "PASS" else "-" for k in ("nodes", "ranks", "sum")])
+        else:
+            downloads.append([trial, app.get("os"), app.get("wheel_source", "offline" if app["stage"] == "python"
+                                                                else UNKNOWN), app.get("ca_sha256", "-")])
+    detail = ["", "## Application evidence", "",
+              "Each result is linked by full baseline and executable digests. Only the latest unambiguous result per "
+              "stage, role, image and test version on a current baseline counts. A failed collection leaves earlier results as history."]
+    brief, coverage = [], {}
+    for (sif, test, role, site), stages in sorted(rounds.items()):
+        states = []
+        for stage in STAGES:
+            attempt = latest(stages.get(stage, []))
+            states.append(attempt["result"] if attempt else ("TIE" if stage in stages else "UNTESTED"))
+        brief.append([site, role, sif[:12], test[:12]] + states)
+        if all(states[i] == "PASS" for i in (0, 2, 3)):
+            coverage.setdefault((sif, test, role), set()).add(site)
+    if rows:
+        detail += table(rows, "Application attempts", ["Trial", "UTC", "Runtime", "Stage", "Result", "Link",
+                        "SIF", "Test", "CLI", "Reason"])
+        if environments:
+            detail += table(environments, "MPI environments and results", ["Trial", "Launch OS", "Compute OS",
+                            "mpi4py", "MPI", "MPI version", "Nodes", "Ranks", "Sum"])
+        if downloads:
+            detail += table(downloads, "Python package tests", ["Trial", "OS", "Wheel source", "CA bundle SHA-256"])
+        hashes = sorted({(a["sif_sha256"], a["test_sha256"]) for a in apps})
+        detail += table(hashes, "Application digests", ["Full SIF SHA-256", "Full test SHA-256"])
+    else:
+        detail += ["", "No application attempts supplied."]
+    status = []
+    for (sif, test, role), sites in sorted(coverage.items()):
+        if len(sites) >= 2:
+            status.append("Image `{}` with the {} runtime passed offline Python installation and both MPI placements "
+                          "on {} of {} listed sites ({}).".format(sif[:12], TITLES[role], len(sites), len(current),
+                                                                ", ".join(sorted(sites))))
+    if not status:
+        status.append("Cross-site portability remains unproven. It requires one unchanged SIF and the same test version "
+                      "and runtime role passing Python installation and both MPI placements on at least two sites.")
+    if brief:
+        status += table(brief, "Latest application tests", ["Site", "Runtime", "SIF", "Test", "Python", "HTTPS", "1 node", "2 nodes"])
+    status += ["", "The MPI test requires two communicating ranks and a sum of 3 on the requested number of hosts. "
+               "It does not measure network speed or identify the active fabric. HTTPS verifies a download with the selected "
+               "CA bundle. An endpoint with a known DoD trust chain is needed to establish DoD-specific trust."]
+    return status, detail
+
+
+def summarize(records, apps):
+    polls = gather_status()
+    sites = sorted(set(polls) | {r["site"] for r in records + apps})
+    current, rows, findings = {}, [], []
+    for site in sites:
+        history = [r for r in records if r["site"] == site]
+        r = current[site] = latest(history)
+        contact = polls[site][2] if site in polls else "Local file"
+        if not r:
+            rows.append([site, contact, "-", "-", "-", "-", "-", "UTC tie" if history else "No baseline"])
+            continue
+        images = r["images"]
+        def result(role):
+            counts = [i[role]["result"] for i in images]
+            outcome = counts[0] if len(set(counts)) == 1 else "{} of {} pass".format(counts.count("PASS"), len(images))
+            version = images[0][role]["version"]
+            return outcome if version in ("", UNKNOWN) else version + " " + outcome
+        verdicts = {verdict(img, r) for img in images}
+        summary = ", ".join(sorted(verdicts))
+        if site in polls and contact != "OK":
+            summary = "Historical only"
+        rows.append([site, contact, r.get("measured_utc", r["utc"])[:10], r["os"],
+                     result("system"), result("rpm"), result("build"), summary])
+        if summary == "Historical only":
+            continue
+        if any(i.get("original", {}).get("result") == "FAIL" and i["build"]["result"] == "PASS" for i in images):
+            findings.append("**{}** — The rebuilt runtime ran an image that failed with the earlier private build.".format(site))
+        if all(i["rpm"]["result"] == "PASS" for i in images):
+            findings.append("**{}** — The tested package ran all {} login image checks without recompiling Apptainer.".format(
+                site, len(images)))
+            rpm = images[0]["rpm"]
+            if rpm["provider"] in ("redhat-native-auto", "go-native") and any(i["kind"] == "plain" for i in images):
+                findings.append("**{}** — Package metadata indicates native Go cryptography. The plain control ran "
+                                "without adding OpenSSL to the image.".format(site))
+        if any(i["rpm"]["result"] == "PASS" and i["build"]["result"] == "FAIL" for i in images):
+            findings.append("**{}** — A packaged binary ran an image where our build failed. Compare the embedded Go and crypto profiles.".format(site))
+        if any(i["rpm"]["result"] == "FAIL" and i["build"]["result"] == "PASS" for i in images):
+            findings.append("**{}** — Our build ran an image where the tested package failed.".format(site))
+    high = ["# Can one Apptainer workflow serve the fleet?", "",
+            "We compare the installed software, a signed distribution package and a private build on identical images at each site. "
+            "Login results cover the user ID, namespaces and a writable bind. A site can pass those checks before any MPI job runs.",
+            "", "Earlier FIPS failures occurred when a runtime needed an OpenSSL library missing from the container. "
+            "Some newer packages use native Go cryptography and can avoid that startup dependency. "
+            "The package, toolchain and image together determine which results carry over."]
+    high += table(rows, "Latest login evidence per site", ["Site", "Collection", "Test date UTC", "OS",
+                            "System", "RPM", "Our build", "RPM vs build"])
+    high += ["", "MATCH means both candidates passed the corresponding image under comparable conditions. "
+             "DIFFER means just one passed. BOTH FAIL means neither passed. OPEN means incomplete. "
+             "MIXED flags different hosts or overlay choices. Historical rows reflect a previous file after an incomplete pull. "
+             "Collection dates describe file retrieval, not a fresh test run."]
+    if findings:
+        high += [""] + ["- " + x for x in findings]
+    status, detail = application_tables(apps, {digest(r): r for r in records}, current, polls)
+    high += ["", "## One image across sites", ""] + status
+    high += ["", "[Technical evidence and historical results](REPORT.md)"]
+    if polls:
+        detail += table([polls[s] for s in sorted(polls)], "Latest SSH collection",
+                        ["Site", "Attempt UTC", "Status", "New", "Duplicate", "Rejected", "Latest file UTC"])
+    return "\n".join(high) + "\n", "\n".join(detail) + "\n"
 
 
 def report(files):
@@ -313,10 +521,17 @@ def report(files):
     for path in paths:
         data = load(Path(path))
         unique[digest(data)] = data
-    records = list(unique.values())
-    report_text = render(records)
-    atomic(OUT / "REPORT.md", report_text)
-    print("Report {}   ({} records)".format(OUT / "REPORT.md", len(records)))
+    reports(list(unique.values()))
+
+
+def reports(unique):
+    records = [r for r in unique if r["schema"] == SCHEMA]
+    apps = [r for r in unique if r["schema"] == APPLICATION]
+    high, detail = summarize(records, apps)
+    atomic(OUT / "REPORT.md", render(records) + detail)
+    atomic(OUT / "SUMMARY.md", high)
+    print("Summary", OUT / "SUMMARY.md")
+    print("Report {}   ({} records)".format(OUT / "REPORT.md", len(unique)))
 
 
 def main(argv):
@@ -339,6 +554,7 @@ def main(argv):
     filename = "{}-{}-{}.json".format(alias, record["utc"].replace(":", ""), record["record_sha256"][:12])
     path = OUT / filename
     atomic(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
+    atomic(folder / "baseline.sha256", record["record_sha256"] + "\n")
     print("Site record", path)
     print("SIF           System     RPM        Our build   RPM vs build")
     for img in record["images"]:

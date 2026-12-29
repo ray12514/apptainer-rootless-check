@@ -1,0 +1,57 @@
+Bootstrap: localimage
+From: {{ base }}
+
+# Build once with approved local inputs. Keep each wheel's original filename.
+%files
+    {{ wheels }}/pip-26.3.1-py3-none-any.whl /opt/portable-wheels/pip-26.3.1-py3-none-any.whl
+    {{ wheels }}/{{ mpi4py_wheel }} /opt/portable-wheels/{{ mpi4py_wheel }}
+
+%post
+    set -eu
+    umask 022
+    test ! -e /opt/portable-python
+    python3 -I -B -m venv --without-pip /opt/portable-python
+    /opt/portable-python/bin/python3 -I -B - <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import sys
+
+if sys.implementation.name != "cpython" or sys.version_info < (3, 10) or sys.prefix != "/opt/portable-python":
+    raise SystemExit("Expected an isolated CPython 3.10+ environment.")
+wheels = Path("/opt/portable-wheels")
+pip = wheels / "pip-26.3.1-py3-none-any.whl"
+mpi, = wheels.glob("mpi4py-*.whl")
+for path, pin in ((pip, "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"),
+                  (mpi, "{{ mpi4py_sha256 }}")):
+    if hashlib.sha256(path.read_bytes()).hexdigest() != pin:
+        raise SystemExit("Unexpected wheel digest for " + path.name)
+Path("/proof").mkdir(exist_ok=True)
+Path("/proof/portable_mpi.py").touch(exist_ok=False)
+os.environ["PIP_CONFIG_FILE"] = os.devnull
+sys.path.insert(0, str(pip))
+sys.argv = ["pip", "--isolated", "--disable-pip-version-check", "--no-cache-dir",
+            "install", "--no-index", "--no-deps", "--only-binary=:all:", "--no-compile", str(mpi)]
+runpy.run_module("pip", run_name="__main__")
+PY
+
+%environment
+    export PATH="/opt/portable-python/bin:$PATH"
+
+%test
+    python3 -I -B - <<'PY'
+from pathlib import Path
+import ssl
+import mpi4py
+
+if not Path(mpi4py.__file__).resolve().is_relative_to("/opt/portable-python"):
+    raise SystemExit("Expected the mpi4py installed in this image.")
+# Check MPI library loading without starting an MPI job during the build.
+mpi4py.rc.initialize = False
+from mpi4py import MPI
+vendor, version = MPI.get_vendor()
+if "mpich" not in vendor.lower():
+    raise SystemExit("Expected an MPICH base, found " + vendor)
+print("mpi4py", mpi4py.__version__, vendor, version, ssl.OPENSSL_VERSION)
+PY
