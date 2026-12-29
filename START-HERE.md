@@ -71,6 +71,8 @@ After `PASS verify`, build Apptainer under your own account.
 ./check build
 ```
 
+If installation ended with `Unexpected Apptainer version`, [inspect the private installation](#recover-an-unexpected-apptainer-version) before starting another build.
+
 After `APPTAINER_SUID_INSTALL=0` and `PASS build`, create the SIF from local programs.
 
 ```bash
@@ -102,6 +104,55 @@ Save [site workload comparisons](README.md#use-the-containers-you-actually-run) 
 ## Without a system installation
 
 Use `./check preflight` in place of `./check verify` and continue with `./check build` and `./check image`. Use `./check smoke` in place of `./check login`. A side-by-side comparison needs a reference installation.
+
+## Recover an unexpected Apptainer version
+
+`No file capabilities detected` is a successful check. Earlier builds inside the kit checkout could use the enclosing Git commit ID as Apptainer's version. Installation could finish and the version check would then fail. Changing nodes alone cannot correct the embedded version.
+
+**1. Inspect the existing installation.** In the same checkout with the same `WORK`, copy this block. In a new shell, run `source ./site.local.sh` first. This check leaves the installation untouched and runs no image.
+
+```bash
+git pull --ff-only &&
+export WORKDIR &&
+./check version
+```
+
+- **`version_issue=kit-git` followed by `FAIL version`** confirms this specific mismatch. Continue below. The failure keeps the old build from passing validation.
+- **`PASS version`** means the private version matches. Skip recovery. If the previous build never printed `PASS build`, inspect its log before using it.
+- **Any other failure** means stop and keep the files. Share the line starting with `expected_version=` and the first error, omitting site paths.
+
+**2. Choose a build host.** Use an interactive compute allocation for a long compile if your site prefers that. If compilation is allowed on the current host and you want to stay there, go straight to step 3.
+
+To switch hosts, request an interactive compute node as usual. These examples assume default accounts and queues. Use only the block for your scheduler and skip it if already in an allocation.
+
+**Slurm**
+
+```bash
+srun --nodes=1 --ntasks=1 --cpus-per-task=2 --time=00:45:00 --pty bash -l
+```
+
+**PBS Pro or OpenPBS**
+
+```bash
+qsub -I -l select=1:ncpus=2 -l walltime=00:45:00
+```
+
+In the allocation, return to the **same shared checkout at the same absolute path**. Load the same Go and Apptainer environment. Run this block and stop unless you see `PASS verify`.
+
+```bash
+source ./site.local.sh &&
+./check verify
+```
+
+**3. Rebuild only the affected installation.** Run once on one host after confirming `version_issue=kit-git`. Keep the old source tree. Allow room for another build.
+
+```bash
+./check build --recover
+```
+
+Look for `configured_version=1.6.1` before compilation. The kit verifies the archive and reuses the private libseccomp files. After compiling the replacement, it saves the old installation and probe under `$WORK/previous.XXXXXXXX/`, prints `previous_install=` and installs at the original path. It refuses recovery for a recorded installation or an unrelated version.
+
+Look for `expected_version=1.6.1 package_version=1.6.1 cli_version=1.6.1`, `APPTAINER_SUID_INSTALL=0` and **`PASS build`**. Continue at [step 5](#5-verify-and-build) with `./check image`. Run [the login check](#6-run-the-login-check) only where small container workloads are allowed. These steps launch no MPI workload.
 
 ## Build with WORKDIR
 

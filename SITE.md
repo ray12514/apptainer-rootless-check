@@ -36,6 +36,12 @@ The kit reruns the hashed probe on each execution host. It measures its own proc
 
 The host gate reads `/proc/sys/crypto/fips_enabled` and checks `fips-mode-setup --check` when present. It records available crypto-policy and OpenSSL version information. Review the corresponding [RHEL guidance](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/security_hardening/switching-rhel-to-fips-mode_security-hardening) or [SUSE hardening guidance](https://documentation.suse.com/compliance/all/pdf/article-stig_en.pdf) for the exact OS release. Python, its OpenSSL provider, the container image and any extra libraries require their own review. The small Python image copies runtime files for a functional test and does not reproduce vendor FIPS provisioning.
 
+## Release version in a Git checkout
+
+Apptainer 1.6.1's [version script](https://github.com/apptainer/apptainer/blob/v1.6.1/scripts/get-version) asks Git for the top-level directory. When the release is unpacked in the kit's default `work/`, Git can find the enclosing kit and report its commit ID. The kit now checks the archive digest and extracted `VERSION`, limits Git discovery, passes the release to [`mconfig -V`](https://github.com/apptainer/apptainer/blob/v1.6.1/mconfig) and checks the generated Makefile before compiling. Go VCS stamping is disabled for the extracted source so it cannot record the kit's revision. The installed CLI and `buildcfg PACKAGE_VERSION` must both report the release.
+
+[Recovery](START-HERE.md#recover-an-unexpected-apptainer-version) requires an unrecorded, user-owned installation at the expected prefix, a version matching a commit in this checkout's history, the old build tree with its matching Makefile and release file, and the prior probe. It repeats these checks before moving the old files aside. Leave the existing `WORK` and private dependencies in place. Keep the old directory for evidence if installation fails.
+
 ## Temporary storage
 
 On a login host, an exported `WORKDIR` selects the parent for temporary build files. See [Build with WORKDIR](START-HERE.md#build-with-workdir) for the retry commands. This keeps the installation, cached Go files, private libseccomp, images and logs in the existing `WORK`. Changing `WORK` starts a separate build.

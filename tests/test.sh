@@ -17,6 +17,9 @@ for f in check scripts/*.sh jobs/* tests/*.sh site.example.sh; do bash -n "$f"; 
 ./check help >/dev/null
 expect_failure ./check invalid
 expect_failure ./check fetch --bad
+expect_failure ./check build --unknown
+expect_failure ./check version extra
+bash tests/version.sh
 # Login scratch is private and per invocation. It must never replace WORK,
 # delete surrounding files, or leak into subsequent scheduler commands.
 (

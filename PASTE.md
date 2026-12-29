@@ -61,7 +61,9 @@ case ${1:-help} in
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
 ./check host           Check runtime prerequisites only, without compiling
 ./check preflight      Check build and runtime prerequisites on this host
+./check version        Compare the private installation with the pinned release
 ./check build          Build Apptainer offline and audit the installation
+./check build --recover  Preserve and rebuild a failed kit Git version install
 ./check image          Create a small SIF from local tools, offline
 ./check python-image   Build a separate offline SIF with local Python 3.10+
 ./check python         Install and import a pinned package inside a SIF, offline
@@ -74,8 +76,9 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
-    login|fips) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
-    seccomp|squashfuse|verify|test|host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
+    login|fips|version) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
+    build) [[ $# == 1 || ( $# == 2 && $2 == --recover ) ]] || die "Usage: ./check build [--recover]" ;;
+    seccomp|squashfuse|verify|test|host|preflight|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
 esac
 
@@ -156,7 +159,8 @@ print(sys.version, ssl.OPENSSL_VERSION)'
             if [[ $1 == verify ]]; then record_system; fi ;;
         login) login_check ;;
         test) compare_runtimes "${2:-0}" ;;
-        build) build_install ;;
+        version) audit_install ;;
+        build) build_install "${2:-}" ;;
         image) make_image ;;
         python-image) make_image python ;;
         python|python-online) container_test "$1" ;;
@@ -505,10 +509,27 @@ build_checks() {
     probe_fips "$probe"
 }
 
+# scripts/get-version looks in the enclosing Git checkout before the
+# extracted VERSION file. A short kit revision is never an Apptainer release.
+kit_version_failure() {
+    local revision=${1%-dirty} build_dir
+    [[ $revision =~ ^[a-f0-9]{4,64}$ ]] || return 1
+    [[ ! -e $WORK/installation.sha256 && ! -L $WORK/installation.sha256 ]] || return 1
+    [[ -O $PREFIX && ! -L $PREFIX && ! -L $APP && ! -L $STARTER ]] || return 1
+    [[ -f $WORK/fips-check && -O $WORK/fips-check && ! -L $WORK/fips-check ]] || return 1
+    [[ $(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null) == "$ROOT" ]] || return 1
+    git -C "$ROOT" merge-base --is-ancestor "$revision" HEAD 2>/dev/null || return 1
+    build_dir=$("$APP" buildcfg BUILDDIR) || return 1
+    [[ $build_dir == "$WORK"/source.????????/apptainer-"$VERSION"/builddir ]] || return 1
+    [[ $(readlink -f "$build_dir") == "$build_dir" ]] || return 1
+    [[ $(cat "$build_dir/../VERSION") == "$VERSION" ]] || return 1
+    grep -Fxq "VERSION := $1" "$build_dir/Makefile"
+}
+
 audit_install() {
-    local bad
+    local bad actual reported
     [[ -x $APP && -x $STARTER && -O $APP && -O $STARTER ]] || die "Expected a user-owned CLI and starter."
-    bad=$(find "$PREFIX" \( -name starter-suid -o -type f -perm /6000 \) -print)
+    bad=$(find "$PREFIX" \( -name starter-suid -o -type f \( -perm -4000 -o -perm -2000 \) \) -print)
     [[ -z $bad ]] || die "Unexpected privileged files: $bad"
     if command -v getcap >/dev/null; then
         bad=$(getcap -r "$PREFIX")
@@ -517,22 +538,60 @@ audit_install() {
     else echo "NOTICE getcap unavailable. File capabilities not checked."; fi
     [[ $("$APP" buildcfg APPTAINER_SUID_INSTALL) == 0 ]] || die "Expected a non-setuid build."
     [[ $("$APP" buildcfg PREFIX) == "$PREFIX" ]] || die "Unexpected installation prefix"
-    [[ $("$APP" buildcfg PACKAGE_VERSION) == "$VERSION" ]] || die "Unexpected Apptainer version."
-    "$APP" version
+    actual=$("$APP" buildcfg PACKAGE_VERSION) || die "Could not read the private PACKAGE_VERSION."
+    reported=$("$APP" version) || die "Could not run the private Apptainer version command."
+    printf 'expected_version=%s package_version=%s cli_version=%s\n' "$VERSION" "$actual" "$reported"
+    [[ $actual == "$reported" ]] || die "The private CLI and its build settings disagree."
+    if [[ $actual != "$VERSION" ]]; then
+        if kit_version_failure "$actual"; then
+            echo "version_issue=kit-git"
+            [[ ${1:-} == --recover ]] && return 0
+            die "The build picked up this kit's Git revision. See START-HERE.md and run ./check build --recover."
+        fi
+        die "Unexpected Apptainer version. Automatic recovery refused. Keep this installation for inspection."
+    fi
+    [[ ${1:-} != --recover ]] || die "The installation already reports the requested release. No changes made."
     echo "APPTAINER_SUID_INSTALL=0"
     stat -c 'owner=%u mode=%a %n' "$APP" "$STARTER"
 }
 
+configure_release() {
+    local flags
+    [[ $(cat VERSION) == "$VERSION" ]] || die "Extracted VERSION differs from the pinned release."
+    # Scope Git discovery and Go VCS stamping to this release build only.
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+    export GIT_CEILING_DIRECTORIES=${PWD%/*}
+    flags=$(go env GOFLAGS)
+    export GOFLAGS="${flags:+$flags }-buildvcs=false"
+    ./mconfig -V "$VERSION" --without-suid --prefix="$PREFIX"
+    grep -Fxq "VERSION := $VERSION" builddir/Makefile ||
+        die "Configuration did not select Apptainer $VERSION. Stopping before compilation."
+    printf 'configured_version=%s\n' "$VERSION"
+}
+
 build_install() {
-    [[ ! -e $PREFIX ]] || die "Install already exists. Use a fresh WORK to preserve previous evidence."
-    build_checks "$WORK/fips-check"
-    local tree
+    local mode=${1:-} tree backup probe=$WORK/fips-check
+    if [[ $mode == --recover ]]; then
+        audit_install --recover
+    else
+        [[ ! -e $PREFIX && ! -L $PREFIX ]] || die "Install already exists. Run ./check version to inspect it."
+    fi
     tree=$(mktemp -d "$WORK/source.XXXXXXXX")
+    if [[ $mode == --recover ]]; then probe=$tree/fips-check; fi
+    build_checks "$probe"
     tar -xzf "$ROOT/dist/$ARCHIVE" -C "$tree"
     (
         cd "$tree/apptainer-$VERSION" || exit
-        ./mconfig --without-suid --prefix="$PREFIX"
+        configure_release
         make -C builddir -j"$GOMAXPROCS" GOPROXY=off
+        if [[ $mode == --recover ]]; then
+            audit_install --recover
+            backup=$(mktemp -d "$WORK/previous.XXXXXXXX")
+            printf 'previous_install=%s/install\n' "$backup"
+            mv -T "$PREFIX" "$backup/install"
+            mv -T "$WORK/fips-check" "$backup/fips-check"
+            mv -T "$probe" "$WORK/fips-check"
+        fi
         make -C builddir GOPROXY=off install
     )
     audit_install
@@ -1495,11 +1554,11 @@ fi
 END_FILE
 sha256sum -c <<'END_HASHES'
 4aab248eb6f748a93d1ee83a140f82559ab8025bd9b43cf3d391cbcd205670bc  .gitignore
-967ac5ccc3452db237e925e2898bbe7e3ba3a93fc92e3805b32685e98337a7a0  check
+52c8547c7b8b7bfbb416cc34854d39183ec23739db20c4fe90ce77ea0d3eca0c  check
 20357a2371d56efd5e2ff5d6ff44348300a2cbf25fbcaccc7953eb639c1549d3  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
 b0fe86028c8a92a5969fb2776bd5f1504b57edf7f0cd81fdee782d1cf2f07be8  scripts/release.sh
-a1e9ad5b62f3abd06cc8dffc7429369540c57ea60c814ec629b39f0b1c13b99a  scripts/build.sh
+ceb4e3f728cb4ff04edb7647341b1444f683ae2a0fd0e43629d01aaaa0ee7b5c  scripts/build.sh
 97fba7c51224f7e56d79b0e336eab3d392698175ed2dea97f0ab92514e95cf54  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
 ac56cfcbf961bf59d0629d2be89a1c4b3045bf181da2c389d53effc1e7fb9c9d  scripts/mpi.sh

@@ -10,6 +10,8 @@ cd apptainer-rootless-check &&
 
 When you see `Verified`, **[continue at step 2](START-HERE.md#2-load-your-site-environment)** to check your host and build as a regular user. Stop after image creation or run `./check login` to compare both installations on the same host with the same SIF. Save compute testing for later.
 
+If you see `Unexpected Apptainer version` after installation, [inspect the private executable and recover a Git version mismatch](START-HERE.md#recover-an-unexpected-apptainer-version) from the same checkout.
+
 If you see `Permission denied` under `/tmp`, [build with WORKDIR](START-HERE.md#build-with-workdir) from the same checkout.
 
 If `./check verify` stops at `seccomp.h: No such file or directory`, [build the missing libseccomp development files without sudo](START-HERE.md#fix-a-missing-seccomph).
@@ -35,6 +37,7 @@ If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FI
 | `./check fips` | Optional isolated check of the host and the Go crypto provider. It runs automatically during verification and build. |
 | `./check verify` | Checks the system executable, real user and mount namespace creation, access to FUSE, image tools, source hashes, C headers, and a compiled Go FIPS probe. Validates configured image hashes, workload paths and optional Python inputs. Records the system path, digest and build configuration. |
 | `./check build` | Builds from vendored sources with `--without-suid` under `$WORK/install`. Checks ownership, set-ID bits, absence of starter-suid, file capabilities if getcap is available, and Go metadata on the CLI and starter. |
+| `./check version` | Checks the private executable's ownership, privilege bits and prefix. Prints the expected, configured and reported versions. A mismatch fails the audit. |
 | `./check image` | Builds a new local SIF offline. Skip this step when supplying a trusted SIF and digest. |
 | `./check login` | Uses the existing SIF for one smoke test per runtime. Verifies the UID, user and mount namespaces and a writable bind. No builds or scheduler calls. |
 | `./check test` | Runs the full local comparison. Creates a small local SIF if needed, inventories features, saves separate logs and explains the result. |

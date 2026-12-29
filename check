@@ -18,7 +18,9 @@ case ${1:-help} in
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
 ./check host           Check runtime prerequisites only, without compiling
 ./check preflight      Check build and runtime prerequisites on this host
+./check version        Compare the private installation with the pinned release
 ./check build          Build Apptainer offline and audit the installation
+./check build --recover  Preserve and rebuild a failed kit Git version install
 ./check image          Create a small SIF from local tools, offline
 ./check python-image   Build a separate offline SIF with local Python 3.10+
 ./check python         Install and import a pinned package inside a SIF, offline
@@ -31,8 +33,9 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
-    login|fips) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
-    seccomp|squashfuse|verify|test|host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
+    login|fips|version) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
+    build) [[ $# == 1 || ( $# == 2 && $2 == --recover ) ]] || die "Usage: ./check build [--recover]" ;;
+    seccomp|squashfuse|verify|test|host|preflight|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
 esac
 
@@ -113,7 +116,8 @@ print(sys.version, ssl.OPENSSL_VERSION)'
             if [[ $1 == verify ]]; then record_system; fi ;;
         login) login_check ;;
         test) compare_runtimes "${2:-0}" ;;
-        build) build_install ;;
+        version) audit_install ;;
+        build) build_install "${2:-}" ;;
         image) make_image ;;
         python-image) make_image python ;;
         python|python-online) container_test "$1" ;;
