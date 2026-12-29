@@ -57,6 +57,7 @@ case ${1:-help} in
 ./check squashfuse     Build a private SquashFUSE helper if needed
 ./check fips           Check the host and run just the Go FIPS probe
 ./check verify         Verify host, build prerequisites and reference Apptainer
+./check hello          Run a small cow greeting inside the user build's existing SIF
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
 ./check host           Check runtime prerequisites only, without compiling
@@ -76,7 +77,7 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
-    login|fips|version) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
+    login|hello|fips|version) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
     build) [[ $# == 1 || ( $# == 2 && $2 == --recover ) ]] || die "Usage: ./check build [--recover]" ;;
     seccomp|squashfuse|verify|test|host|preflight|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
@@ -96,6 +97,14 @@ APP=$PREFIX/bin/apptainer
 STARTER=$PREFIX/libexec/apptainer/bin/starter
 IMAGE=${SIF:-$WORK/proof.sif}
 IMAGE_MANIFEST=$WORK/proof.sha256
+PROOF_OPENSSL=${PROOF_OPENSSL:-0}
+[[ $PROOF_OPENSSL =~ ^[01]$ ]] || die "PROOF_OPENSSL must be 0 or 1."
+export PROOF_OPENSSL
+if [[ $PROOF_OPENSSL == 1 ]]; then
+    [[ -z ${SIF:-} ]] || die "Choose either the kit's OpenSSL proof or an external SIF."
+    IMAGE=$WORK/proof-openssl.sif
+    IMAGE_MANIFEST=$WORK/proof-openssl.sha256
+fi
 if [[ $1 == python* ]]; then
     IMAGE=${SIF:-$WORK/python.sif}
     IMAGE_MANIFEST=$WORK/python.sha256
@@ -125,7 +134,7 @@ main() {
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
     case $stage_name in
-        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test)
+        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|login|smoke)
             prepare_build_tmp ;;
     esac
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
@@ -157,6 +166,7 @@ print(sys.version, ssl.OPENSSL_VERSION)'
             fi
             build_checks "$WORK/preflight-check"
             if [[ $1 == verify ]]; then record_system; fi ;;
+        hello) hello_check ;;
         login) login_check ;;
         test) compare_runtimes "${2:-0}" ;;
         version) audit_install ;;
@@ -210,6 +220,9 @@ export JOBS=2
 # Load site modules, or enable the optional staged Linux amd64 Go toolchain.
 # module load go/1.26.12 squashfs-tools squashfuse
 # export USE_STAGED_GO=1
+
+# EL9 only, for the separate proof-openssl.sif. See START-HERE.md.
+# export PROOF_OPENSSL=1
 
 # Optional user-space overlay driver when the kernel overlay path fails.
 # export OVERLAY_MODE=driver
@@ -327,7 +340,7 @@ prepare_build_tmp() {
     # only our test file and the empty directory, never the parent or WORK.
     trap 'rm -f -- "$stage_tmp/exec-test"; rmdir -- "$stage_tmp" || echo "Review leftover build files in $stage_tmp"' EXIT
     export TMPDIR=$stage_tmp GOTMPDIR=$stage_tmp APPTAINER_TMPDIR=$stage_tmp
-    export TMP=$stage_tmp TEMP=$stage_tmp
+    export TMP=$stage_tmp TEMP=$stage_tmp PROOT_TMP_DIR=$stage_tmp
     printf 'build_tmp=%s\n' "$stage_tmp"
     cp "$(type -P true)" "$stage_tmp/exec-test" || die "Cannot prepare an execution test under $base."
     "$stage_tmp/exec-test" ||
@@ -624,8 +637,8 @@ build_squashfuse() {
 END_FILE
 cat > 'scripts/runtime.sh' <<'END_FILE'
 # shellcheck shell=bash
-runtime_checks() {
-    local bad=0 libexec
+runtime_helpers() {
+    local libexec
     if [[ -f $WORK/squashfuse.sha256 && ${runtime_role:-user} == user ]]; then
         sha256sum -c "$WORK/squashfuse.sha256"
         if [[ $PATH != "$WORK/squashfuse/bin:"* ]]; then export PATH=$WORK/squashfuse/bin:$PATH; fi
@@ -633,6 +646,11 @@ runtime_checks() {
         libexec=$("$APP" buildcfg LIBEXECDIR)
         if [[ -d $libexec/apptainer/bin ]]; then export PATH=$libexec/apptainer/bin:$PATH; fi
     fi
+}
+
+runtime_checks() {
+    local bad=0
+    runtime_helpers
     if unshare -Ur -m true; then echo "User and mount namespace probe passed"
     else echo "Cannot create a root-mapped user and mount namespace here"; bad=1; fi
     if [[ -c /dev/fuse ]] && (exec 3<>/dev/fuse); then echo "Opened /dev/fuse"
@@ -663,10 +681,57 @@ copy_binary() {
     local file=$1 dest=$2 deps lib
     deps=$(ldd "$file")
     [[ $deps != *"not found"* ]] || die "Unresolved dependencies of $file"
-    install -D -m 755 "$file" "$dest$file"
+    install -D -m 755 "$file" "$dest${3:-$file}"
     while read -r lib; do
         install -D -m 755 "$lib" "$dest$lib"
     done < <(awk '$2=="=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' <<<"$deps")
+}
+
+# Keep site keys and certificate stores out of the fixture. Only include a
+# package-supplied OpenSSL config or the named system crypto-policy outputs.
+openssl_config() {
+    local dir=$1 file=$2 real expected
+    real=$(readlink -f "$file")
+    [[ -f $real && -r $real && $(stat -c %u "$real") == 0 ]] ||
+        die "Missing or untrusted OpenSSL config: $file"
+    if grep -Eq -- '-----BEGIN .*PRIVATE KEY-----' "$real"; then
+        die "Refusing to put private key material into the proof image."
+    fi
+    case "$real" in
+        /etc/crypto-policies/back-ends/openssl*.config|/usr/share/crypto-policies/*/openssl*.txt) ;;
+        *)
+            expected=$(rpm -qf --dump "$real" | awk -v f="$real" '$1==f {print $4}') ||
+                die "Cannot verify the packaged OpenSSL config $file. Use a site-approved SIF."
+            [[ $expected =~ ^[0-9a-f]{64}$ && $(digest "$real") == "$expected" ]] ||
+                die "Local changes to $file need site review. Use a site-approved SIF."
+            ;;
+    esac
+    install -D -m 644 "$real" "$dir$file"
+}
+
+# Red Hat Go can load libcrypto after entering the image. A shell's ldd
+# output alone misses both that library and the dynamically loaded provider.
+pack_openssl() {
+    local dir=$1 file provider=/usr/lib64/ossl-modules/fips.so
+    [[ -x /usr/bin/openssl && -r /lib64/libcrypto.so.3 && -r $provider ]] ||
+        die "The OpenSSL proof needs the EL9 OpenSSL 3 runtime, libcrypto.so.3 and fips.so on the build host."
+    command -v rpm >/dev/null || die "Need RPM metadata to verify the public OpenSSL configuration."
+    /usr/bin/openssl version
+    copy_binary /usr/bin/openssl "$dir"
+    copy_binary "$provider" "$dir"
+    copy_binary "$WORK/fips-check" "$dir" /usr/bin/proof-fips
+    [[ -s $dir/lib64/libcrypto.so.3 || -s $dir/usr/lib64/libcrypto.so.3 ]] ||
+        die "System OpenSSL did not resolve the expected libcrypto.so.3."
+    mkdir -p "$dir/etc/pki/tls/openssl.d"
+    openssl_config "$dir" /etc/pki/tls/openssl.cnf
+    for file in /etc/pki/tls/{fips_local,fipsmodule}.cnf /etc/pki/tls/openssl.d/*.{cnf,conf} \
+        /etc/crypto-policies/back-ends/{openssl,opensslcnf,openssl_fips}.config; do
+        if [[ -f $file ]]; then openssl_config "$dir" "$file"; fi
+    done
+    for file in /usr/lib64/ossl-modules/.fips.so.hmac /etc/system-fips; do
+        if [[ -f $file ]]; then install -D -m 644 "$file" "$dir$file"; fi
+    done
+    echo "Included OpenSSL 3, the FIPS provider and the verified Go probe"
 }
 
 populate_rootfs() {
@@ -677,8 +742,15 @@ populate_rootfs() {
     chmod 755 "$dir"
     mkdir -p "$dir"/{etc,proc,sys,dev,tmp,home,proof,mpi,run,var/tmp,usr/bin,bin}
     for cmd in /bin/sh /usr/bin/id /usr/bin/readlink /usr/bin/cat; do
-        copy_binary "$cmd" "$dir"
+        # Minimal EL9 installations use coreutils-single dispatch scripts.
+        if grep -aFxq "#!/usr/bin/coreutils --coreutils-prog-shebang=${cmd##*/}" "$cmd"; then
+            if [[ ! -x $dir/usr/bin/coreutils ]]; then copy_binary /usr/bin/coreutils "$dir"; fi
+            install -D -m 755 "$cmd" "$dir$cmd"
+        else
+            copy_binary "$cmd" "$dir"
+        fi
     done
+    if [[ ${PROOF_OPENSSL:-0} == 1 && ${2:-} != python ]]; then pack_openssl "$dir"; fi
     if [[ ${2:-} == python ]]; then pack_python "$dir"; fi
     chmod 1777 "$dir/tmp" "$dir/var/tmp"
     printf 'root:x:0:0:root:/root:/bin/sh\n' > "$dir/etc/passwd"
@@ -730,11 +802,56 @@ configure_exec() {
     esac
 }
 
+# The greeting and the identity check run in the SIF. No writable test bind,
+# shell on the host as a fallback, reference runtime or network is needed.
+hello_check() {
+    local output scratch kind=built
+    local -a cli
+    verify_install
+    verify_image
+    runtime_helpers
+    if [[ -n ${SIF:-} ]]; then kind=external; fi
+    scratch=$(mktemp -d "$WORK/hello.XXXXXXXX")
+    configure_exec "$scratch"
+    printf 'hello_stage=exec image=%s\n' "$IMAGE"
+    # shellcheck disable=SC2016
+    output=$("${cli[@]}" exec --userns --no-home --no-mount cwd --cleanenv --pwd / "$IMAGE" /bin/sh -ec '
+        uid=$(id -u)
+        test "$uid" = "$1" && test "$uid" != 0 || exit 21
+        if test "$2" = built; then test "$(cat /proof-image)" = apptainer-rootless-check; fi
+        if test "$3" = 1; then
+            /usr/bin/proof-fips
+            echo "inside_image_fips_probe=passed"
+        fi
+        cat <<"COW"
+ _______________________
+< Hello from Apptainer! >
+ -----------------------
+        \   ^__^
+         \  (oo)\_______
+            (__)\       )\/\
+                ||----w |
+                ||     ||
+COW
+        printf "hello_uid=%s\n" "$uid"
+    ' hello "$UID" "$kind" "$PROOF_OPENSSL") || {
+        if [[ -n $output ]]; then printf '%s\n' "$output"; fi
+        die "The container greeting failed. Review the first runtime error above."
+    }
+    printf '%s\n' "$output"
+    grep -Fxq "hello_uid=$UID" <<<"$output" || die "No matching UID from the container."
+    grep -Fxq '< Hello from Apptainer! >' <<<"$output" || die "Missing container greeting."
+    if [[ $PROOF_OPENSSL == 1 ]]; then
+        grep -Fxq 'inside_image_fips_probe=passed' <<<"$output" || die "Missing in-image FIPS probe result."
+    fi
+}
+
 # This runs on the actual host for each rank. Leave scheduler and PMI variables
 # intact for MPI, but isolate the standalone smoke test from inherited variables.
 container_test() {
     local action=$1 nodes=${2:-0} scratch mark kind=built
     if [[ -n ${SIF:-} ]]; then kind=external; fi
+    if [[ $kind == built && $IMAGE == "$WORK/proof-openssl.sif" ]]; then kind=openssl; fi
     local -a cli=("$APP") opts=(--userns --no-home --no-mount cwd --pwd /)
     printf 'runtime=%s executable=%s\n' "$runtime_role" "$APP"
     if [[ $runtime_role == user ]]; then verify_install; fi
@@ -754,7 +871,7 @@ container_test() {
         sha256sum -c "$WORK/mpi.sha256"
         printf 'UCX_TLS=%s\n' "${UCX_TLS:-default}"
         opts+=(--bind "$WORK/mpi:/mpi:ro")
-        if [[ $kind == built && -z ${MPI_BINDS:-}${MPI_LIBDIRS:-} ]]; then
+        if [[ $kind != external && -z ${MPI_BINDS:-}${MPI_LIBDIRS:-} ]]; then
             # Discover dependencies on the rank host. Avoid copying MPI libraries
             # into an image or replacing the image's loader and libc.
             local soname path deps
@@ -794,7 +911,11 @@ container_test() {
                 echo "root_filesystem=${fs%% *}"
             fi
         done < /proc/self/mountinfo
-        if test "$7" = built; then test "$(cat /proof-image)" = apptainer-rootless-check; fi
+        if test "$7" != external; then test "$(cat /proof-image)" = apptainer-rootless-check; fi
+        if test "$7" = openssl; then
+            /usr/bin/proof-fips
+            echo "inside_image_fips_probe=passed"
+        fi
         test "$(cat /proof/input)" = "$4"
         echo "$4" > /proof/output
         case "$5" in
@@ -1030,10 +1151,15 @@ login_check() {
     sha256sum -c "$comparison/images.sha256" "$comparison/binaries.sha256"
     for side in system user; do
         printf '\n%s runtime\n\n' "$side" >> "$summary"
-        grep -E '^(inside_uid=|root_filesystem=|go_fips_enabled=|fips_backend=|sha256_provider=|Writable bind round trip passed)' \
+        grep -E '^(inside_uid=|root_filesystem=|go_fips_enabled=|fips_backend=|sha256_provider=|inside_image_fips_probe=|Writable bind round trip passed)' \
             "$comparison/userns-rw-bind.$side.log" | sed 's/^/    /' >> "$summary" || :
     done
-    if ((failed)); then die "Login check failed. Review both logs in $comparison."; fi
+    if ((failed)); then
+        if grep -Fq 'required OpenSSL backend is unavailable' "$comparison"/userns-rw-bind.*.log; then
+            echo "The runtime could not load OpenSSL. See START-HERE.md under Test the OpenSSL image."
+        fi
+        die "Login check failed. Review both logs in $comparison."
+    fi
     printf '\nBoth runs kept the host UID, entered new user and mount namespaces and returned the writable bind challenge. This check covers one host. MPI, broader feature parity and FIPS approval remain untested.\n' >> "$summary"
     cat "$summary"
 }
@@ -1554,15 +1680,15 @@ fi
 END_FILE
 sha256sum -c <<'END_HASHES'
 4aab248eb6f748a93d1ee83a140f82559ab8025bd9b43cf3d391cbcd205670bc  .gitignore
-52c8547c7b8b7bfbb416cc34854d39183ec23739db20c4fe90ce77ea0d3eca0c  check
-20357a2371d56efd5e2ff5d6ff44348300a2cbf25fbcaccc7953eb639c1549d3  site.example.sh
+db640a10595a33d367d2ff8905f64d2b3f1de755b396a78bf48c2e35f651ba11  check
+2b98e247c15ddd8910d1440a122d28e8ba8085d1f4c2f1220ca7e9a58d844d35  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
 b0fe86028c8a92a5969fb2776bd5f1504b57edf7f0cd81fdee782d1cf2f07be8  scripts/release.sh
-ceb4e3f728cb4ff04edb7647341b1444f683ae2a0fd0e43629d01aaaa0ee7b5c  scripts/build.sh
-97fba7c51224f7e56d79b0e336eab3d392698175ed2dea97f0ab92514e95cf54  scripts/runtime.sh
+50768ea060b333b2146bb7e815864bf081a5c7d9df2a79569efe06cbce44d20f  scripts/build.sh
+3ecbe26dc381bf1b219731ee77fca0b047e921efebb61c4aeaf5adc94bb0679e  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
 ac56cfcbf961bf59d0629d2be89a1c4b3045bf181da2c389d53effc1e7fb9c9d  scripts/mpi.sh
-f9d40ddedb707487d91f1c841422ac0c4269d7fe3dd4411ab5ef96d9a3291e51  scripts/compare.sh
+3ddd29c9f11f640d92084fcaf13691620a2400c43907df7b6ab5281cc21daa8e  scripts/compare.sh
 312788c577b07def9277fa5b35bba04932ec6e7ebbcb180555d741ed90a48194  scripts/report.sh
 cd870e5ba68966f2094ff1df7f989b6b1236ca9ee03779838b58d614bcf9bde0  src/fips.go
 22094967d020e0a1e6d8488389aa74a9d50350fb82831ca5f164635ba317123e  src/fips_redhat.go

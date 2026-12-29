@@ -19,7 +19,41 @@ expect_failure ./check invalid
 expect_failure ./check fetch --bad
 expect_failure ./check build --unknown
 expect_failure ./check version extra
+expect_failure ./check hello extra
+expect_failure env PROOF_OPENSSL=1 SIF=/external.sif ./check hello
+expect_failure env PROOF_OPENSSL=bad ./check image
 bash tests/version.sh
+(
+    source scripts/runtime.sh
+    IMAGE=$WORK/proof-openssl.sif
+    APP=mock_hello
+    PROOF_OPENSSL=1
+    unset SIF OVERLAY_MODE
+    runtime_role=user
+    verify_install() { echo verified-install; }
+    verify_image() { echo verified-image; }
+    runtime_helpers() { :; }
+    # The greeting must avoid this heavier precheck. APP calls mock_hello indirectly.
+    # shellcheck disable=SC2329
+    runtime_checks() { die "Unexpected prerequisite probe"; }
+    # shellcheck disable=SC2329
+    mock_hello() {
+        [[ $1 == exec && $2 == --userns && $* != *--bind* && $* == *"--cleanenv --pwd / $IMAGE /bin/sh -ec"* ]] ||
+            die "Unexpected hello command"
+        [[ $* == *'/usr/bin/proof-fips'* && $* == *"hello $UID built 1" ]] || die "Missing image check"
+        if [[ ${omit_probe:-0} == 0 ]]; then echo 'inside_image_fips_probe=passed'; fi
+        echo '< Hello from Apptainer! >'
+        printf 'hello_uid=%s\n' "${mock_uid:-$UID}"
+        return "${mock_status:-0}"
+    }
+    hello_check > "$WORK/hello.out"
+    grep -qx verified-install "$WORK/hello.out"
+    grep -qx verified-image "$WORK/hello.out"
+    if (mock_uid=wrong hello_check) >/dev/null 2>&1; then die "Wrong greeting UID accepted"; fi
+    if (mock_status=1 hello_check) >/dev/null 2>&1; then die "Failed runtime accepted"; fi
+    if (omit_probe=1 hello_check) >/dev/null 2>&1; then die "Missing provider check accepted"; fi
+    if (APP=true hello_check) >/dev/null 2>&1; then die "Missing greeting accepted"; fi
+)
 # Login scratch is private and per invocation. It must never replace WORK,
 # delete surrounding files, or leak into subsequent scheduler commands.
 (
@@ -33,7 +67,7 @@ bash tests/version.sh
     (
         prepare_build_tmp
         [[ $TMPDIR == "$WORKDIR"/apptainer-tmp.* && $GOTMPDIR == "$TMPDIR" && $APPTAINER_TMPDIR == "$TMPDIR" ]]
-        [[ $TEMP == "$TMPDIR" && $TMP == "$TMPDIR" && -x $TMPDIR/exec-test ]]
+        [[ $TEMP == "$TMPDIR" && $TMP == "$TMPDIR" && $PROOT_TMP_DIR == "$TMPDIR" && -x $TMPDIR/exec-test ]]
         [[ $(LC_ALL=C ls -ld "$TMPDIR") == drwx------* || $(LC_ALL=C ls -ld "$TMPDIR") == drwx--S---* ]]
         bash -c '[[ $TMPDIR == "$GOTMPDIR" && $TMPDIR == "$APPTAINER_TMPDIR" ]]'
         echo "$TMPDIR" > "$WORK/chosen"

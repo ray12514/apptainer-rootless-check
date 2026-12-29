@@ -16,7 +16,7 @@ prepare_build_tmp() {
     # only our test file and the empty directory, never the parent or WORK.
     trap 'rm -f -- "$stage_tmp/exec-test"; rmdir -- "$stage_tmp" || echo "Review leftover build files in $stage_tmp"' EXIT
     export TMPDIR=$stage_tmp GOTMPDIR=$stage_tmp APPTAINER_TMPDIR=$stage_tmp
-    export TMP=$stage_tmp TEMP=$stage_tmp
+    export TMP=$stage_tmp TEMP=$stage_tmp PROOT_TMP_DIR=$stage_tmp
     printf 'build_tmp=%s\n' "$stage_tmp"
     cp "$(type -P true)" "$stage_tmp/exec-test" || die "Cannot prepare an execution test under $base."
     "$stage_tmp/exec-test" ||

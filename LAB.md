@@ -2,6 +2,14 @@
 
 **28–29 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
 
+## OpenSSL inside the SIF
+
+The [OpenSSL proof](START-HERE.md#test-the-openssl-image) was assembled from an AlmaLinux 9 filesystem with OpenSSL 3.5.5 and its FIPS provider. The embedded probe was compiled with the signed EL9 Red Hat Go 1.26.10 toolchain. The VM lacked a host FIPS flag, so this isolated test required OpenSSL FIPS in the probe process and used the kit's lab-only host setting. The kit does not set a process override on site.
+
+With `libcrypto.so.3` omitted, the shell started but the probe failed to initialize OpenSSL. With the library included, the same probe reported `openssl_fips_enabled=true` and verified the OpenSSL SHA-256 implementation. The private runtime printed the cow and `hello_uid=1001`. The system 1.5.3 and private 1.6.1 runtimes both returned `inside_image_fips_probe=passed` and matched on the namespace and writable-bind check. Both SIF digests verified. The original minimal SIF remained available.
+
+This was a split lab test. The EL9 files were staged separately and packed using the private Apptainer built on Debian with upstream Go 1.26.12. The lab used FUSE overlay and a `noexec` mount on `/tmp`. Editing the live lab script during the build interrupted its final status line after installation. An unchanged script snapshot verified the installation hashes and version and passed image creation, hello and login. This exercise does not establish startup with a Red Hat-built starter on a FIPS-enabled cluster, or formal compliance.
+
 ## Version recovery inside a clone
 
 Using the default `work/` inside a Git clone, Apptainer's unmodified `mconfig` wrote the enclosing kit revision `465a788` into the Makefile, although the verified source archive contained `VERSION=1.6.1`. Earlier lab builds placed `WORK` outside the clone and missed this case.

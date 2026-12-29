@@ -139,10 +139,15 @@ login_check() {
     sha256sum -c "$comparison/images.sha256" "$comparison/binaries.sha256"
     for side in system user; do
         printf '\n%s runtime\n\n' "$side" >> "$summary"
-        grep -E '^(inside_uid=|root_filesystem=|go_fips_enabled=|fips_backend=|sha256_provider=|Writable bind round trip passed)' \
+        grep -E '^(inside_uid=|root_filesystem=|go_fips_enabled=|fips_backend=|sha256_provider=|inside_image_fips_probe=|Writable bind round trip passed)' \
             "$comparison/userns-rw-bind.$side.log" | sed 's/^/    /' >> "$summary" || :
     done
-    if ((failed)); then die "Login check failed. Review both logs in $comparison."; fi
+    if ((failed)); then
+        if grep -Fq 'required OpenSSL backend is unavailable' "$comparison"/userns-rw-bind.*.log; then
+            echo "The runtime could not load OpenSSL. See START-HERE.md under Test the OpenSSL image."
+        fi
+        die "Login check failed. Review both logs in $comparison."
+    fi
     printf '\nBoth runs kept the host UID, entered new user and mount namespaces and returned the writable bind challenge. This check covers one host. MPI, broader feature parity and FIPS approval remain untested.\n' >> "$summary"
     cat "$summary"
 }

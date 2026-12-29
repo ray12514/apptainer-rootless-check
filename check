@@ -14,6 +14,7 @@ case ${1:-help} in
 ./check squashfuse     Build a private SquashFUSE helper if needed
 ./check fips           Check the host and run just the Go FIPS probe
 ./check verify         Verify host, build prerequisites and reference Apptainer
+./check hello          Run a small cow greeting inside the user build's existing SIF
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
 ./check host           Check runtime prerequisites only, without compiling
@@ -33,7 +34,7 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
-    login|fips|version) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
+    login|hello|fips|version) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
     build) [[ $# == 1 || ( $# == 2 && $2 == --recover ) ]] || die "Usage: ./check build [--recover]" ;;
     seccomp|squashfuse|verify|test|host|preflight|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
@@ -53,6 +54,14 @@ APP=$PREFIX/bin/apptainer
 STARTER=$PREFIX/libexec/apptainer/bin/starter
 IMAGE=${SIF:-$WORK/proof.sif}
 IMAGE_MANIFEST=$WORK/proof.sha256
+PROOF_OPENSSL=${PROOF_OPENSSL:-0}
+[[ $PROOF_OPENSSL =~ ^[01]$ ]] || die "PROOF_OPENSSL must be 0 or 1."
+export PROOF_OPENSSL
+if [[ $PROOF_OPENSSL == 1 ]]; then
+    [[ -z ${SIF:-} ]] || die "Choose either the kit's OpenSSL proof or an external SIF."
+    IMAGE=$WORK/proof-openssl.sif
+    IMAGE_MANIFEST=$WORK/proof-openssl.sha256
+fi
 if [[ $1 == python* ]]; then
     IMAGE=${SIF:-$WORK/python.sif}
     IMAGE_MANIFEST=$WORK/python.sha256
@@ -82,7 +91,7 @@ main() {
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
     case $stage_name in
-        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test)
+        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|login|smoke)
             prepare_build_tmp ;;
     esac
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
@@ -114,6 +123,7 @@ print(sys.version, ssl.OPENSSL_VERSION)'
             fi
             build_checks "$WORK/preflight-check"
             if [[ $1 == verify ]]; then record_system; fi ;;
+        hello) hello_check ;;
         login) login_check ;;
         test) compare_runtimes "${2:-0}" ;;
         version) audit_install ;;

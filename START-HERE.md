@@ -83,7 +83,17 @@ After `APPTAINER_SUID_INSTALL=0` and `PASS build`, create the SIF from local pro
 
 ## 6 Run the login check
 
+**If you saw `FIPS mode is enabled, but the required OpenSSL backend is unavailable`**, go directly to [Test the OpenSSL image](#test-the-openssl-image). Keep your existing installation.
+
 Where permitted, run this on the login host. In a new session, return to the same kit directory, load the same modules and run `source ./site.local.sh`. The system executable path and digest must match step 5.
+
+For a quick greeting using only your private Apptainer, run the following. It checks the image marker and user ID without requesting a writable test bind.
+
+```bash
+./check hello
+```
+
+Look for the cow, `hello_uid=` and `PASS hello`. Then compare the two runtimes.
 
 ```bash
 ./check login
@@ -104,6 +114,38 @@ Save [site workload comparisons](README.md#use-the-containers-you-actually-run) 
 ## Without a system installation
 
 Use `./check preflight` in place of `./check verify` and continue with `./check build` and `./check image`. Use `./check smoke` in place of `./check login`. A side-by-side comparison needs a reference installation.
+
+## Test the OpenSSL image
+
+Use this if the original `proof.sif` passed with the system runtime but your build stopped with **`the required OpenSSL backend is unavailable`**. The tiny shell image can lack the OpenSSL library that Red Hat Go needs after entering the container. The `OK` lines for the binaries and SIF confirm file hashes.
+
+**1. Make a second image locally.** Stay in the existing kit directory. In a new session, source `./site.local.sh` first. Use the same `WORK` and the EL9 build host where image creation succeeded. No registry image, sudo or Apptainer rebuild is needed.
+
+```bash
+git pull --ff-only &&
+export WORKDIR PROOF_OPENSSL=1 &&
+./check image
+```
+
+Wait for `PASS image`. The new file is `$WORK/proof-openssl.sif` (normally `work/proof-openssl.sif`). The original `proof.sif` stays in place. Keep both private. This test uses the host's OpenSSL 3 libraries, FIPS provider, selected configuration files and the previously verified Go probe. See [what goes in the image](SITE.md#openssl-in-the-proof-image).
+
+**2. Run the cow greeting** where small containers are allowed. Stay in the same shell, or set `export PROOF_OPENSSL=1` again after loading your site settings. Skip step 1 if the new image already exists.
+
+```bash
+./check hello
+```
+
+Look **after `hello_stage=exec`** for `openssl_fips_enabled=true` on Red Hat Go, `inside_image_fips_probe=passed`, the cow and `PASS hello`. This runs a shell inside the SIF without the writable bind challenge.
+
+**3. Compare both installations** on the same new SIF.
+
+```bash
+./check login
+```
+
+Look for `userns-rw-bind | PASS | PASS | MATCH` and `PASS login`. A greeting alone does not establish that the writable bind works. If either step fails, stop and note the first `ERROR` or `FATAL` line and the comparison row if shown. Omit site paths. Keep the host FIPS settings unchanged.
+
+For future shells and jobs, add `export PROOF_OPENSSL=1` to `site.local.sh` if you want to keep using this proof. Use `unset PROOF_OPENSSL` to return to the original image. Never select an external `SIF` and this option together.
 
 ## Recover an unexpected Apptainer version
 

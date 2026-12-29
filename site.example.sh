@@ -12,6 +12,9 @@ export JOBS=2
 # module load go/1.26.12 squashfs-tools squashfuse
 # export USE_STAGED_GO=1
 
+# EL9 only, for the separate proof-openssl.sif. See START-HERE.md.
+# export PROOF_OPENSSL=1
+
 # Optional user-space overlay driver when the kernel overlay path fails.
 # export OVERLAY_MODE=driver
 # To include offline Python in the comparisons, stage wheels first.
