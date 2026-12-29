@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Rebuild the private runtime beside the original paired login trial.
+# shellcheck disable=SC1091,SC2034
+set -eo pipefail
+umask 077
+cd "$(dirname "$0")"
+ROOT=$(pwd -P)
+die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
+mode=build
+case ${1:-} in
+    '') [[ $# == 0 ]] || exit 2 ;;
+    test|path) [[ $# == 1 ]] || exit 2; mode=$1 ;;
+    *) echo "Usage: ./rebuild-native [test|path]  See NATIVE-BUILD.md"; exit 2 ;;
+esac
+[[ $(uname -s) == Linux && $EUID == "$UID" && $UID != 0 ]] || die "Use your ordinary Linux account."
+if [[ -f site.local.sh ]]; then source ./site.local.sh >&2; fi
+set -euo pipefail
+umask 077
+export LC_ALL=C GOTOOLCHAIN=local GOPROXY=off GOWORK=off
+source scripts/release.sh
+source scripts/build.sh
+source scripts/runtime.sh
+source discovery/rpm.sh     # Independent log and status for each check.
+source discovery/native.sh
+
+private_dir() {
+    [[ -d $1 && -O $1 && ! -L $1 && $(stat -c %a "$1") =~ ^[02]?700$ ]] ||
+        die "Expected an owner-only private directory at $1"
+}
+base=$(cd "${WORK:-$ROOT/work}" && pwd -P)
+[[ $base =~ ^/[a-zA-Z0-9_./+-]+$ ]] || die "Use the original login WORK directory."
+private_dir "$base"
+pointer=$base/native.current
+if [[ $mode != build ]]; then
+    selected=$pointer
+    if [[ $mode == test ]]; then selected=$base/native.built; fi
+    [[ -f $selected && ! -L $selected ]] || die "No matching native build here yet."
+    name=$(<"$selected")
+    [[ $name =~ ^native\.[a-zA-Z0-9]{8}$ ]] || die "Invalid native build name."
+    WORK=$base/$name
+    private_dir "$WORK"
+    sha256sum --quiet -c "$WORK/installation.sha256"
+    if [[ $mode == path ]]; then
+        printf '%s\n' "$WORK/install/bin/apptainer"
+        exit
+    fi
+fi
+[[ ${REQUIRE_HOST_FIPS:-1} == 1 ]] || die "This rebuild requires host FIPS mode."
+export REQUIRE_HOST_FIPS=1
+for prefix in APPTAINERENV_ SINGULARITYENV_; do
+    for key in GOLANG_NATIVE_HOSTFIPS_OVERRIDE OPENSSL_FORCE_FIPS_MODE GOLANG_FIPS GODEBUG; do
+        var=$prefix$key
+        [[ -z ${!var+x} ]] || die "Remove the container override $var before testing."
+    done
+done
+if [[ $mode == test ]]; then
+    sha256sum --quiet -c "$WORK/origin.sha256"
+    read -r trial previous < "$WORK/origin"
+else
+    [[ -f $base/finish.current && ! -L $base/finish.current ]] || die "Use the checkout from the paired login test."
+    trial=$(<"$base/finish.current")
+fi
+[[ ${trial%/*} == "$base" && ${trial##*/} =~ ^finish\.[a-zA-Z0-9]{8}$ && -f $trial/ready ]] || die "Missing login trial."
+private_dir "$trial"
+if ! grep -Fxq "WORK=$base" "$trial/profile.txt" || ! grep -qx 'PROOF_OPENSSL=1' "$trial/profile.txt" ||
+    ! grep -qx 'SIF=' "$trial/profile.txt" || ! grep -qx 'REQUIRE_HOST_FIPS=1' "$trial/profile.txt"; then
+    die "Expected the saved FIPS login test with the kit OpenSSL image."
+fi
+proof_gcc=$(sed -n 's/^PROOF_GCC=//p' "$trial/profile.txt")
+[[ $proof_gcc =~ ^[01]$ ]] || die "Missing saved image choice."
+fixture=proof-openssl
+if [[ $proof_gcc == 1 ]]; then fixture=proof-openssl-gcc; fi
+if [[ $mode == build ]]; then previous=$(<"$trial/rpm-discovery.current"); fi
+[[ $previous =~ ^rpm-discovery\.[a-zA-Z0-9]{8}$ ]] || die "Missing paired comparison."
+prior=$trial/$previous
+private_dir "$prior"
+saved() { awk -F '\t' -v k="$1" '$1==k {print $2}' "$prior/findings.tsv"; }
+plain=$(saved plain_sha256)
+primary=$(saved sif_sha256)
+check_inputs() {
+    (cd "$prior" && sha256sum --quiet -c evidence.sha256)
+    sha256sum --quiet -c "$trial/setup.sha256" "$trial/checksums.sha256"
+    [[ $(saved unchanged) == PASS && $(saved uid) == "$UID" &&
+       $(saved private_sha256) == "$(digest "$base/install/bin/apptainer")" &&
+       $plain =~ ^[a-f0-9]{64}$ && $primary =~ ^[a-f0-9]{64}$ && $plain != "$primary" &&
+       $(<"$base/proof.sha256") == "$plain  $base/proof.sif" &&
+       $(head -1 "$trial/checksums.sha256") == "$primary  $base/$fixture.sif" ]] ||
+        die "The earlier comparison, private build or image selection changed."
+    verify "$base/proof.sif" "$plain"
+    verify "$base/$fixture.sif" "$primary"
+}
+check_inputs
+if [[ $mode == build ]]; then WORK=$(mktemp -d "$base/native.XXXXXXXX"); fi
+export WORK BUILD_TMPDIR=${BUILD_TMPDIR:-${WORKDIR:-$WORK}}
+PREFIX=$WORK/install
+APP=$PREFIX/bin/apptainer
+STARTER=$PREFIX/libexec/apptainer/bin/starter
+attempt=$(mktemp -d "$WORK/run.XXXXXXXX")
+echo "Private logs $attempt"
+fact utc "$(date -u +%FT%TZ)"
+fact host "$(uname -n)"
+fact uid "$UID"
+fact prior "$prior"
+fact plain_sha256 "$plain"
+fact sif_sha256 "$primary"
+fact overlay "${OVERLAY_MODE:-auto}"
+sha256sum rebuild-native discovery/native.sh discovery/rpm.sh "$prior/findings.tsv" \
+    "$trial/setup.sha256" "$trial/checksums.sha256" > "$attempt/inputs.sha256"
+state=''
+probe host host_policy
+[[ $state == PASS ]] || die "Host FIPS check failed."
+if [[ $mode == build ]]; then
+    if [[ -f $base/squashfuse.sha256 ]]; then
+        sha256sum --quiet -c "$base/squashfuse.sha256"
+        install -Dm755 "$base/squashfuse/bin/squashfuse_ll" "$WORK/squashfuse/bin/squashfuse_ll"
+        sha256sum "$WORK/squashfuse/bin/squashfuse_ll" > "$WORK/squashfuse.sha256"
+    fi
+    echo "Building private Apptainer $VERSION with native Go FIPS. This can take several minutes."
+    probe build native_build
+    [[ $state == PASS ]] || die "Build stopped. Original installation preserved."
+    printf '%s %s\n' "$trial" "$previous" > "$WORK/origin"
+    sha256sum "$WORK/origin" "$WORK/installation.sha256" "$prior/findings.tsv" \
+        "$trial/profile.txt" "$trial/setup.sha256" "$trial/checksums.sha256" > "$WORK/origin.sha256"
+    printf '%s\n' "${WORK##*/}" > "$attempt/built"
+    mv -T "$attempt/built" "$base/native.built"
+fi
+sha256sum "$WORK/installation.sha256" >> "$attempt/inputs.sha256"
+probe plain native_smoke proof 0 0 "$plain"
+plain_result=$state
+probe openssl native_smoke "$fixture" 1 "$proof_gcc" "$primary"
+openssl_result=$state
+probe native_in_plain native_inside
+inside_result=$state
+check_inputs > "$attempt/recheck.log"
+sha256sum --quiet -c "$attempt/inputs.sha256" "$WORK/origin.sha256" "$WORK/installation.sha256"
+{
+    printf '\n%-18s %-12s %s\n' 'Image' 'Original' 'Rebuilt'
+    printf '%-18s %-12s %s\n' 'Plain' "$(saved private_plain)" "$plain_result"
+    printf '%-18s %-12s %s\n' 'OpenSSL' "$(saved private_launch)" "$openssl_result"
+    printf 'Native Go FIPS probe in plain SIF   %s\n' "$inside_result"
+    echo "Original installation and both images unchanged."
+} | tee "$attempt/result.txt"
+(cd "$attempt" && sha256sum ./*.log findings.tsv inputs.sha256 result.txt > evidence.sha256)
+[[ $plain_result:$openssl_result:$inside_result == PASS:PASS:PASS ]] ||
+    die "See the failed check above. No change to the selected build."
+printf '%s\n' "${WORK##*/}" > "$attempt/current"
+mv -T "$attempt/current" "$pointer"
+echo "PASS native rebuild"
+echo "Private executable $APP"

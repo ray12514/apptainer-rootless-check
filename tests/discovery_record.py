@@ -148,8 +148,11 @@ with TemporaryDirectory() as tmp:
     assert "Comparison REVIEW" in brief and "extracted RPM passed both" in brief
     assert "| Original plain proof | PASS | FAIL | PASS | UNTESTED |" in brief
     assert "Private plain run" in brief and "No shell UID" in brief and "automatic host detection" in brief
+    assert "NATIVE-BUILD.md" in brief and "Managed installation" not in brief
     assert "front" not in brief and "1001" not in brief and PLAIN not in brief and str(work) not in brief
     assert (attempt / "site-record.md").read_text(encoding="utf-8") == text
+    current = save()
+    assert "historical workload" not in current and "FIPS approval" not in current
     put(attempt / "private_plain.log", error + "selected_sif_sha256=" + PLAIN + "\noverlay_mode=auto\n")
     assert "failure stage is uncertain" in summary()
     put(attempt / "metadata.log", "rpm_profile=redhat-native-auto component=cli\n")

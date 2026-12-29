@@ -1,5 +1,7 @@
 # Build Apptainer directly on your HPC host
 
+**Already compared both SIFs and only Private failed on plain?** For the required OpenSSL backend error, open [NATIVE-BUILD.md → Rebuild and test both images](NATIVE-BUILD.md#rebuild-and-test-both-images).
+
 **Already passed `./finish login`?** [Test the prebuilt RPM on that image](RPM-DISCOVERY.md#resume-after-a-passing-login) before compute. If you have only run `./check login`, first [record the paired login](FINISH.md#1-resume-on-the-login-node).
 
 **Just checking this system?** Use [SURVEY.md → Copy this block](SURVEY.md#copy-this-block) before downloading anything. See [UPGRADE.md](UPGRADE.md) to compare older installations and [PATCHES.md](PATCHES.md) for the evidence needed to confirm security fixes.
@@ -99,7 +101,7 @@ After `APPTAINER_SUID_INSTALL=0` and `PASS build`, create the SIF from local pro
 
 ## 6 Run the login check
 
-**If you saw `FIPS mode is enabled, but the required OpenSSL backend is unavailable`**, go directly to [Test the OpenSSL image](#test-the-openssl-image). Keep your existing installation.
+**If you saw `FIPS mode is enabled, but the required OpenSSL backend is unavailable`**, [test the OpenSSL image](#test-the-openssl-image) to isolate the dependency. If you already have the paired RPM comparison, [rebuild the private runtime](NATIVE-BUILD.md#rebuild-and-test-both-images).
 
 Where permitted, run this on the login host. In a new session, return to the same kit directory, load the same modules and run `source ./site.local.sh`. The system executable path and digest must match step 5.
 

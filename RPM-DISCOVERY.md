@@ -27,7 +27,7 @@ git pull --ff-only &&
 ./try-rpm summary
 ```
 
-Read **Candidate default** separately from **Comparison**. If the candidate passed both rows and `Private` failed the plain image, `REVIEW` preserves the private failure. The signed RPM cleared both launch checks. The installation and security decisions remain separate. A missing `zypper` is immaterial for the direct EPEL test.
+If the candidate passed both rows and `Private` failed the plain image, `REVIEW` preserves the private failure. For the required OpenSSL backend error on Red Hat Go 1.26, **[rebuild the private runtime and test both images](NATIVE-BUILD.md#rebuild-and-test-both-images)**. A missing `zypper` is immaterial for the direct EPEL test.
 
 For a plain-image OpenSSL error, the summary checks whether the selected image digest and overlay setting appeared before the error and whether the container shell had reported its UID. The plain test never invokes the image's `proof-fips` helper. The private runtime also has a host-side check before launch. These markers narrow the failing stage without identifying the exact process.
 
@@ -49,9 +49,7 @@ To refresh the complete private report, including the earlier phases, run this f
 | Default fails, FUSE retry passes | Overlay selection affected execution. Investigate storage, helper versions and host policy before attributing a failure to crypto. |
 | OpenSSL fixture passes and plain fails | Image-sensitive behavior remains. Compare `candidate_plain.log` with the site and private runs. Look for missing libraries, the required OpenSSL backend or errors before the shell started. |
 | Only the RPM fails on the same image | Inspect `placement.log`, `linkage.log`, `requires.txt` and the failed launch. A missing dependency, different default or private layout can explain a difference. Confirm on a designated managed test host before excluding the RPM. |
-| All three pass | These binaries ran these exact bytes on this host. The earlier issue was not observed for those combinations. Unknown images, broader feature parity, package upgrades and formal FIPS approval remain open. |
-
-**Can we call the old incident fixed?** Compare the same triggering image, command, OS, policy and configuration against the exact affected RPM and the new one. Retain the package release and hash, image hash and first error. If the old RPM or original reproducer is unknown, report only what ran here. The system binary may be a site rebuild. Check for vendor backports and the [package history](HISTORY.md) before attributing a fix to an upstream version.
+| All three pass | These binaries ran these exact images on this host. The table records the tested combinations. |
 
 The final outcome concerns the launches. `REVIEW` keeps any default failures or an unusable second control visible. Both `BLOCKED` and `REVIEW` exit nonzero. An independent static `metadata REVIEW` does not prevent a runtime check. A working probe in the SIF measures that probe. It cannot attest to every cryptographic service used by Apptainer. See [RPM-FIPS.md](RPM-FIPS.md) and the [Go FIPS documentation](https://go.dev/doc/security/fips140).
 
@@ -101,6 +99,5 @@ Each attempt prints the path to **site-record.md**. Keep the directory private. 
 | 3. Assemble and run | Pin image and runtime hashes. Administrators control host namespace policy, device access, mount restrictions and system FIPS configuration. A user can select allowed executable scratch and supply helpers. This direct SIF path needs working user and mount namespaces and access to FUSE. Multi-ID builds add mapping requirements. |
 | 4. Test the stock RPM | Save the three-way results above before scheduling compute. Separate packaging, image and runtime errors. |
 | 5. Later workloads | [FINISH.md](FINISH.md) compares the original site and source runtimes on one and two nodes and records Python, image builds and optional LAMMPS. The extracted RPM stays outside those jobs. An MPI result alone cannot identify the fabric. |
-| 6. Deployment and approval | Users can build an evaluation RPM with registered build dependencies. Host operators manage system packages, keys, rollback and policy. Validate the actual [managed installation](ADMIN.md) and obtain a security decision for the exact provider and environment. |
 
 After later jobs finish, refresh with `./try-rpm report`. It matches the pinned trial and recorded jobs. Missing historical evidence stays unknown. A successful private install alongside a system copy demonstrates coexistence. A clean host or isolated builder with no existing copy gives separate [independence evidence](LAB.md).

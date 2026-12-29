@@ -1,5 +1,7 @@
 # Can a regular user run the site's Apptainer workloads?
 
+**Private build failed only on the plain SIF with an OpenSSL error?** [NATIVE-BUILD.md → Rebuild and test both images](NATIVE-BUILD.md#rebuild-and-test-both-images) uses the same Red Hat Go 1.26 compiler and creates a second private Apptainer.
+
 **Passed `./finish login`?** [RPM-DISCOVERY.md → Resume after a passing login](RPM-DISCOVERY.md#resume-after-a-passing-login) tests the prebuilt RPM beside the site and private copies before compute. It uses your existing image, saves a private site record and stops. [Test the RPM first on a fresh host](RPM-DISCOVERY.md#test-the-rpm-first-on-another-system) needs no prior build.
 
 **Passed `./check login` only?** [FINISH.md → Resume on the login node](FINISH.md#1-resume-on-the-login-node) records the existing installation for comparison. For PBS use [the PBS job sequence](FLEET.md#automated-compute-checks).

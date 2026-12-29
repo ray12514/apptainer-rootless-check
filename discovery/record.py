@@ -246,7 +246,7 @@ def diagnostics(attempt, f):
         if f.get("candidate_launch") == "PASS" and f.get("candidate_plain") == "FAIL":
             notes.append("- The candidate worked with the selected image only. Compare image dependencies before recommending a default.")
         if f.get("candidate_plain") == "PASS" and "FAIL" in (f.get("system_plain"), f.get("private_plain")):
-            notes.append("- The stock RPM ran the plain control where another runtime failed. Confirm the exact historical workload before closing the incident.")
+            notes.append("- The plain SIF ran with the stock RPM. The failing runtime used the same image bytes.")
         if f.get("candidate_launch") == "FAIL" and f.get("system_launch") == f.get("private_launch") == "PASS":
             notes.append("- Only the candidate failed on the selected SIF. Investigate its package, private layout and defaults.")
         if any(f.get(k + "_driver") == "PASS" and f.get(k) == "FAIL" for k in ("candidate_launch", "candidate_plain")):
@@ -365,7 +365,9 @@ def summary(attempt, work, f, uid, image_name, primary, system_hash, private_has
             else:
                 stage = "The image was verified. No shell UID was recorded before the error."
         lines.append(label + " plain run required an unavailable OpenSSL backend. " + stage)
-    lines.append("Scope covers local launch checks. Managed installation and FIPS approval remain open.")
+        if role == "private" and image_name == "OpenSSL" and checked.get("private_launch") == "PASS" and \
+                re.match(r"^go1\.26\.", f.get("private_go", "")):
+            lines.append("For the Red Hat Go 1.26 private build, see NATIVE-BUILD.md to rebuild and retest both SIFs.")
     return "\n".join(lines)
 
 
@@ -393,7 +395,6 @@ def record(work, trial, attempt, brief=False):
                  "", "Only the prebuilt package was selected. Site and private builds remain untested.", ""]
         lines += discovery_rows(work, f, str(os.getuid()), "plain", primary, "", "")
         lines += diagnostics(attempt, f)
-        lines += ["", "Operator review of package installation, host controls and FIPS approval remains open."]
         return save_record(attempt, lines)
     profile = fields(read(trial / "profile.txt"), "=")
     if profile.get("WORK") != str(work) or profile.get("COMPARE_SYSTEM") not in ("0", "1"):
@@ -500,11 +501,8 @@ def record(work, trial, attempt, brief=False):
                   "", "## Independent RPM observation", ""])
     lines.extend(discovery_rows(work, f, uid, image_name, primary, system_hash, private_hash))
     lines += diagnostics(attempt, f)
-    lines.extend(["", "**Decision pending.** A working OpenSSL image can supply libraries absent from a plain SIF. "
-                  "Qualify each image separately. Repository visibility, RPM inspection and package installation are distinct. "
-                  "Private extraction leaves the system RPM database unchanged. An embedded compiler version describes the original build. "
-                  "Confirm transport separately and obtain security review of the exact crypto provider, operating environment "
-                  "and services before claiming FIPS approval. Keep host and package identifiers private."])
+    lines.extend(["", "The plain SIF runs the shell challenge. The OpenSSL SIF also runs its own provider probe. "
+                  "These rows describe the original builds. A separate native rebuild records its own results."])
     return save_record(attempt, lines)
 
 

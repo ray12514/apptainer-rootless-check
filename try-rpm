@@ -83,7 +83,7 @@ finalize() {
     printf '%s\n' "${attempt##*/}" > "$attempt/current"
     mv -T "$attempt/current" "$pointer"
     render
-    echo "Stop here for RPM review. No jobs submitted."
+    echo "Comparison saved. No jobs submitted."
     exit "$rc"
 }
 trap finalize EXIT
@@ -218,4 +218,4 @@ if [[ $outcome == REVIEW ]]; then
     detail="See individual rows. A failed default remains failed even if the FUSE retry passed."
     exit 1
 fi
-detail="All attempted default launches passed. Untested images, managed installation and FIPS approval remain open."
+detail="All attempted default launches passed."
