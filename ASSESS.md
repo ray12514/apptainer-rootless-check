@@ -1,5 +1,7 @@
 # Is this host a candidate?
 
+**For one self-contained paste on a new system use [SURVEY.md](SURVEY.md#copy-this-block).** Continue below when you have the kit and want deeper checks against its selected files, compiler and build settings.
+
 **A missing dependency does not by itself require root.** Find out whether the account can use an approved tool from a module or private directory, whether the host permits the operation, and whether the site authorizes this workload on this node. Record separate answers for compilation, SIF creation, execution and multi-node jobs. No preinstalled Apptainer is required to assess or compile the source.
 
 ## 1 Inspect the login host

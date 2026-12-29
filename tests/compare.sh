@@ -43,6 +43,41 @@ grep -Fxq 'option exec --bind' "$comparison/help"
 grep -Fxq 'option exec --cleanenv' "$comparison/help"
 grep -Fxq 'option global --verbose' "$comparison/help"
 
+# Detect the actual build flag, preserve argument boundaries and never retry
+# a failed build as though the flag were missing.
+source scripts/runtime.sh
+fake_builder() {
+    case "$1" in
+        help)
+            [[ $* == 'help build' ]] || return 2
+            printf '%s\n' "$build_help"
+            return "${help_status:-0}" ;;
+        build)
+            printf '%s\n' "$@" >> "$comparison/build.args"
+            return "${build_status:-0}" ;;
+        *) return 2 ;;
+    esac
+}
+inputs=(--disable-cache --notest 'output image.sif' 'input directory')
+build_help=$'Options:\n      --disable-cache   see --mksquashfs-args in newer versions\n      --mksquashfs-args-extra string'
+APP=fake_builder build_sif "${inputs[@]}" 2>"$comparison/legacy.log"
+printf '%s\n' build "${inputs[@]}" | cmp - "$comparison/build.args"
+grep -Fq 'site compression and CPU defaults' "$comparison/legacy.log"
+
+build_help=$'Options:\n      --mksquashfs-args string   extra arguments to pass to mksquashfs'
+for expected in 0 42; do
+    : > "$comparison/build.args"
+    rc=0
+    APP=fake_builder build_status=$expected build_sif "${inputs[@]}" || rc=$?
+    [[ $rc == "$expected" ]]
+    printf '%s\n' build '--mksquashfs-args=-processors 1 -comp gzip' "${inputs[@]}" | cmp - "$comparison/build.args"
+done
+
+: > "$comparison/build.args"
+if (APP=fake_builder help_status=2 build_sif "${inputs[@]}") 2>/dev/null; then die "Failed build help accepted"; fi
+if (APP=fake_builder build_help='' build_sif "${inputs[@]}") 2>/dev/null; then die "Empty build help accepted"; fi
+[[ ! -s $comparison/build.args ]]
+
 # Only inspect the workload script during verification. Its execution
 # belongs inside the two runtimes during the comparison.
 source scripts/release.sh

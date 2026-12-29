@@ -2,6 +2,36 @@
 
 **28–29 December 2026** · Linux x86_64 environments on Docker Desktop's Linux 6.12.76 VM
 
+## Standalone survey on enterprise Linux
+
+The [single paste](SURVEY.md#copy-this-block) ran in interactive Bash with simulated tool availability, an older compiler, a backported flag and a separate private work directory. The [same script](survey.sh) produced a private report as an ordinary user on clean AlmaLinux 8.10, Red Hat UBI 9.9 and SLES 15 SP7 images without Apptainer or Go. A separate AlmaLinux 9.8 trial observed executable `nodev` work storage and a `noexec` `/tmp`. No network access was available during these surveys.
+
+We then tested the extracted CLI and configuration from each [evaluation RPM](#enterprise-linux-and-suse-package-builds) on its corresponding base. UBI reported 1.6.1 immediately. On minimal SLES the survey identified a missing runtime library, `libseccomp.so.2`. In a separate staging step, UID 65534 used SUSE's SLE_BCI repository to download `libseccomp2-2.5.4-150400.4.3.1.x86_64`. Its RPM signature and digests passed `rpm -K`. With the extracted library in a private directory on the process library path, the offline survey read version 1.6.1, `APPTAINER_SUID_INSTALL=0` and all seven selected help flags on SLES.
+
+This demonstrates a user-space library fix for the extracted CLI. It does not register an RPM dependency, install the package, test a SIF launch on SLES or establish FIPS compliance. A managed installation still needs dependency resolution through the site's package manager.
+
+## Three-release builder comparison
+
+On 29 December the [standalone survey](SURVEY.md) and [offline builder comparison](tests/builders.sh) ran under UID 65534 in an isolated Debian 12 environment with networking disabled, all capabilities dropped and no privilege elevation. The test used one input directory and one gzip tar archive with the same marker. For each successful build it extracted the SquashFS partition from the SIF and compared the file byte for byte. The test environment supplied SquashFS tools. No privileged starter or running container was needed for the successful conversions.
+
+| Actual CLI | Directory to SIF | Tar to data SIF | Selected options in help |
+| --- | --- | --- | --- |
+| Upstream 1.3.6-1 | Exact match | Rejected `--data` | `exec --userns` present. No `build --mksquashfs-args`, `build --overlay` or `exec --basepath`. |
+| Packaged 1.5.3 | Exact match | Blocked at namespace creation | Adds `--mksquashfs-args`, `--data`, `exec --no-env` and `exec --device`. |
+| Site evaluation 1.6.1 | Exact match | Exact match | Also lists `build --overlay` and `exec --basepath`. |
+
+The harness returned failure overall to preserve both nonzero results. The 1.5.3 diagnostic does not establish how it would behave under another policy. The [1.6 release history](https://github.com/apptainer/apptainer/blob/v1.6.1/CHANGELOG.md#L35-L92) documents the addition of tar input. [Container execution and MPI](#side-by-side-comparison) were tested separately on 1.5.3 and 1.6.1. We have no 1.3.6 execution result, site FIPS approval or physical-cluster measurements from this experiment.
+
+The 1.3.6 CLI and configuration came from [the upstream RPM](https://github.com/apptainer/apptainer/releases/tag/v1.3.6). Its SHA-256 matched the [published checksum](https://github.com/apptainer/apptainer/releases/download/v1.3.6/sha256sums) `1890dd3df87b06b0a9b2845b81b5709c0033fcca5673b03cc69ce9cb755e9605`. A separate AlmaLinux 9.8 parser check confirmed the unsupported build flags. The 1.6.1 CLI came from the UBI evaluation RPM below. Both RPMs were extracted for this comparison. This experiment did not install them or validate signatures.
+
+| CLI | SHA-256 of tested executable |
+| --- | --- |
+| 1.3.6-1 | `6ef98814c7ac6d35d8a3a05c7b467003d928856e425ba804d7dfafcf59c4e7a9` |
+| 1.5.3 | `2cbfdcbc53a0a1eb56a1327cc42c4cfbdb48beaa03b9a26547df9e4556d3b673` |
+| 1.6.1 | `45524618c7422e77db9a17cc55d2f2eaeb6144630a260e4b493b4c31f56ab466` |
+
+For a repeat in a CPU-limited lab, pass trusted absolute CLI paths as separate arguments to `bash tests/builders.sh`. It prints the private evidence directory and each exit status. On production systems use the [site trial](UPGRADE.md#a-short-site-trial) and keep the FIPS checks enabled.
+
 ## Older default Go and private build tools
 
 An isolated, disconnected Linux environment started with Go 1.25.13 on PATH and no visible libseccomp development metadata. The [host survey](ASSESS.md) flagged the compiler as too old for Apptainer 1.6.1. The source preflight rejected it. UID 1001 then built private libseccomp 2.6.2 and selected the staged Go 1.26.12 toolchain. The C link check, source checks and native FIPS probe passed. The shell still reported the original Go 1.25.13 afterward.

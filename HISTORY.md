@@ -4,6 +4,8 @@
 
 ## First survey on an older system
 
+For a single paste before downloading the kit, open [SURVEY.md](SURVEY.md#copy-this-block). Compare [release capabilities and measured results](UPGRADE.md) and [supplier patch evidence](PATCHES.md) separately from the compiler history below.
+
 Start in an approved, executable project directory on a new site. Preserve the default modules for the baseline. This first block downloads the kit and inventories the login host without compiling, installing or replacing anything.
 
 ```bash

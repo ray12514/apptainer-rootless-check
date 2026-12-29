@@ -1,5 +1,6 @@
 /dist/
 /work/
+apptainer-survey.????????
 *.log
 *.out
 *.err

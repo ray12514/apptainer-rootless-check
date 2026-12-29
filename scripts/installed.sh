@@ -33,7 +33,7 @@ installed_test() {
         IMAGE_MANIFEST=$dir/first.sha256
         mkdir "$dir/rootfs"
         (populate_rootfs "$dir/rootfs")
-        "$APP" build --disable-cache --notest --mksquashfs-args='-processors 1 -comp gzip' "$IMAGE" "$dir/rootfs"
+        build_sif --disable-cache --notest "$IMAGE" "$dir/rootfs"
         sha256sum "$IMAGE" | tee "$IMAGE_MANIFEST"
     fi
     container_test smoke

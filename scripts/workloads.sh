@@ -52,12 +52,12 @@ workload_row() {
 
 workload_build() {
     local output=$comparison/$1-${runtime_role:?}.sif
-    local -a build=(build --disable-cache --notest --mksquashfs-args='-processors 1 -comp gzip')
+    local -a build=(--disable-cache --notest)
     if [[ $1 == python && ${PYTHON_SINGLE_UID:-0} == 1 ]]; then
         echo "Python recipe uses only the caller's UID mapping, with no external fakeroot command."
         build+=(--ignore-subuid --ignore-fakeroot-command)
     fi
-    "$APP" "${build[@]}" "$output" "$2"
+    build_sif "${build[@]}" "$output" "$2"
     "$APP" sif list "$output"
     sha256sum "$output" | tee "$output.sha256"
 }
@@ -160,7 +160,7 @@ EOF
 data_feature() {
     local dir=$comparison/$runtime_role-data part
     mkdir "$dir"
-    "$APP" build --data --mksquashfs-args='-processors 1 -comp gzip' "$dir/data.sif" "$comparison/inputs.tar.gz"
+    build_sif --data "$dir/data.sif" "$comparison/inputs.tar.gz"
     "$APP" sif list "$dir/data.sif" | tee "$dir/list"
     part=$(awk '/FS [(]Squashfs/ {print $1}' "$dir/list")
     [[ $part =~ ^[0-9]+$ ]] || die "Expected one SquashFS descriptor."

@@ -177,6 +177,20 @@ populate_rootfs() {
     echo 'apptainer-rootless-check' > "$dir/proof-image"
 }
 
+# The option first shipped in 1.4. Check the actual builder so an older
+# reference (or a vendor backport) gets a fair test with the same inputs.
+build_sif() {
+    local page
+    page=$("$APP" help build) || die "Cannot read build options for $APP."
+    [[ -n $page ]] || die "Empty build help for $APP."
+    if grep -Eq '^[[:space:]]+(-., )?--mksquashfs-args([[:space:]=]|$)' <<<"$page"; then
+        set -- "--mksquashfs-args=-processors 1 -comp gzip" "$@"
+    else
+        echo "Builder lacks --mksquashfs-args. Using site compression and CPU defaults." >&2
+    fi
+    "$APP" build "$@"
+}
+
 make_image() {
     verify_install
     [[ -z ${SIF:-} && ! -e $IMAGE ]] || die "This stage only creates a new image. Skip it for an existing SIF."
@@ -184,7 +198,7 @@ make_image() {
     local dir
     dir=$(mktemp -d "$WORK/rootfs.XXXXXXXX")
     (populate_rootfs "$dir" "${1:-}")
-    "$APP" build --disable-cache --notest --mksquashfs-args='-processors 1 -comp gzip' "$IMAGE" "$dir"
+    build_sif --disable-cache --notest "$IMAGE" "$dir"
     "$APP" sif list "$IMAGE"
     sha256sum "$IMAGE" | tee "$IMAGE_MANIFEST"
 }

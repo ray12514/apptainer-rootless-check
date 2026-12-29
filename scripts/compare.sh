@@ -179,7 +179,7 @@ exercise_feature() {
             ' check "$token"
             "${cli[@]}" exec "${opts[@]}" --no-mount tmp "$IMAGE" /bin/sh -ec 'test ! -e "/tmp/$1"' check "$token" ;;
         build|repack)
-            "$APP" build --disable-cache --notest --mksquashfs-args='-processors 1 -comp gzip' "$scratch/rebuilt.sif" "$2"
+            build_sif --disable-cache --notest "$scratch/rebuilt.sif" "$2"
             "$APP" sif list "$scratch/rebuilt.sif"
             "${cli[@]}" exec "${opts[@]}" "$scratch/rebuilt.sif" /bin/sh -ec 'test "$(cat /proof-image)" = apptainer-rootless-check' ;;
         site)

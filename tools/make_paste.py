@@ -5,7 +5,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = """
-.gitignore check submit site.example.sh site-cases.example
+.gitignore check submit survey.sh site.example.sh site-cases.example
 scripts/assess.sh scripts/packages.sh scripts/research.sh src/lj.in examples/research.def
 scripts/rpm.sh scripts/installed.sh scripts/apptainer-site.spec scripts/workloads.sh
 scripts/compute.sh jobs/compute.slurm jobs/compute.pbs src/status.py
@@ -54,7 +54,7 @@ def render():
     parts.append("sha256sum -c <<'END_HASHES'\n")
     parts.extend(hashes)
     parts.append("""END_HASHES
-chmod 700 check submit scripts/report.sh jobs/*
+chmod 700 check submit survey.sh scripts/report.sh jobs/*
 echo 'PASS setup'
 END_APPTAINER_KIT
 ```
@@ -62,12 +62,23 @@ END_APPTAINER_KIT
     return "".join(parts)
 
 
+def survey():
+    script = (ROOT / "survey.sh").read_text(encoding="utf-8")
+    if "\t" in script or {"END_APPTAINER_SURVEY", "```"}.intersection(script.splitlines()):
+        raise ValueError("survey.sh contains an unsafe paste delimiter or a tab")
+    header = (ROOT / "tools/survey-header.md").read_text(encoding="utf-8")
+    return (header.rstrip() + "\n\n```bash\n"
+            "WORKDIR=\"${WORKDIR:-}\" bash <<'END_APPTAINER_SURVEY'\n"
+            + script + "END_APPTAINER_SURVEY\n```\n")
+
+
 if __name__ == "__main__":
-    target = ROOT / "PASTE.md"
-    if sys.argv[1:] == ["--check"]:
-        if target.read_bytes() != render().encode("utf-8"):
-            raise SystemExit("PASTE.md has drifted. Run python3 tools/make_paste.py")
-    elif len(sys.argv) == 1:
-        target.write_text(render(), encoding="utf-8")
-    else:
+    if sys.argv[1:] not in ([], ["--check"]):
         raise SystemExit("Usage: python3 tools/make_paste.py [--check]")
+    for name, content in (("PASTE.md", render()), ("SURVEY.md", survey())):
+        target = ROOT / name
+        if sys.argv[1:]:
+            if target.read_bytes() != content.encode("utf-8"):
+                raise SystemExit(f"{name} has drifted. Run python3 tools/make_paste.py")
+        else:
+            target.write_text(content, encoding="utf-8")

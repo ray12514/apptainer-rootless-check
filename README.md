@@ -1,5 +1,9 @@
 # Can a regular user run the site's Apptainer workloads?
 
+**First visit to a system? Open [SURVEY.md → Copy this block](SURVEY.md#copy-this-block).** Copy the one Bash block and paste it on the login node. It records what is installed, what the application team can supply and which host changes need site authority. Repeat unchanged in a compute allocation. No prior checkout or setup needed.
+
+**Deciding whether to upgrade?** See [UPGRADE.md — 1.3.6 through 1.6.1](UPGRADE.md) for capabilities and actual test results, and [PATCHES.md — security coverage and backports](PATCHES.md) for package-specific checks.
+
 **You can compile and install Apptainer into your own directory without an existing Apptainer.** A system copy is used for comparisons. The ability to execute containers depends on host policy and helpers.
 
 - [HISTORY.md — older systems, Go requirements by release and the FIPS incidents](HISTORY.md)
@@ -12,7 +16,7 @@
 - [Rocky Linux, AlmaLinux, Ubuntu and Python builds](FLEET.md#typical-images-and-python)
 - [ADMIN.md — evaluate and test an RPM](ADMIN.md)
 
-**[Start here → START-HERE.md](START-HERE.md)**. SSH into your Linux host and paste this block into Bash in a writable project directory. The first command gets the scripts from this public repo. The last command downloads and verifies [Apptainer 1.6.1](https://github.com/apptainer/apptainer/releases/tag/v1.6.1) from the upstream GitHub release.
+**[Ready to build → START-HERE.md](START-HERE.md)**. SSH into your Linux host and paste this block into Bash in a writable project directory. The first command gets the scripts from this public repo. The last command downloads and verifies [Apptainer 1.6.1](https://github.com/apptainer/apptainer/releases/tag/v1.6.1) from the upstream GitHub release.
 
 ```bash
 git clone https://github.com/ray12514/apptainer-rootless-check.git &&
