@@ -2,6 +2,20 @@
 
 **28–29 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
 
+## Build with noexec on tmp
+
+On 29 December the lab mounted `/tmp` with `noexec`. A Go test run failed with `fork/exec /tmp/go-build…/exe/fips: permission denied`. The same program ran after selecting private scratch under [`WORKDIR`](START-HERE.md#build-with-workdir). Directing scratch back to the restricted mount made the kit stop before compilation. The mount stayed `noexec` throughout.
+
+| Check | Observed result |
+| --- | --- |
+| Compiler scratch | Go created its temporary build tree inside the private directory under `WORKDIR`. Build and image stages each cleaned up their own directory. |
+| Existing dependencies | Private libseccomp 2.6.2 headers, static library and pkg-config metadata retained their original SHA-256 checksums. |
+| `PASS build` | UID 1001 built Apptainer 1.6.1 with upstream Go 1.26.12. CLI and starter were owned by UID 1001 with mode 0755. `APPTAINER_SUID_INSTALL=0`. |
+| Installation audit | No set-ID files. With `getcap` unavailable, a separate extended attribute scan found no `security.capability` on the 237 installed regular files. |
+| `PASS image` | UID 1001 built a local SquashFS SIF. Its SHA-256 verified against `87e98d58452224278b1dbb0283c0e5ca5f7bf17e7165d58eb8914d286782c84b`. |
+
+The lab provided a local account record for the test UID. No administrator privileges were used for compilation, installation or SIF creation. The VM lacked the host FIPS flag, so the default host check stopped as expected and the lab used `REQUIRE_HOST_FIPS=0` for these build tests only. The container restricted user namespace creation. This run covered build and image creation. It did not exercise a login or compute workload.
+
 ## Red Hat Go 1.26.10 provider probe
 
 The signed AlmaLinux 9.8 Go RPMs reported `go1.26.10 (Red Hat 1.26.10-1.el9_8)`. The original native-only check printed `go_fips_enabled=false module=v1.0.0` even when the process requested OpenSSL FIPS. The compiled settings included cgo, `strictfipsruntime` and `GOFIPS140=v1.0.0-c2097c7c`, with no native FIPS-on default.

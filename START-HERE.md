@@ -125,7 +125,7 @@ Look for `build_tmp=` under your work directory, `build_tmp_exec=ok` and `PASS v
 
 **If you already saw `PASS build` and only the image step failed**, run `git pull --ff-only && export WORKDIR` and retry `./check image`. Keep any existing installation and evidence. The kit refuses to overwrite a previous installation or SIF.
 
-The kit creates a private temporary directory under `$WORKDIR` for each build step. It leaves `WORK`, your site settings and the system mount options unchanged. Jobs use their normal scheduler scratch settings by default. See [temporary storage](SITE.md#temporary-storage) for details.
+The kit creates a private temporary directory under `$WORKDIR` for each build step. It leaves `WORK`, your site settings and the system mount options unchanged. Jobs use their normal scheduler scratch settings by default. See [temporary storage](SITE.md#temporary-storage) and [the noexec lab results](LAB.md#build-with-noexec-on-tmp).
 
 ## Fix a missing seccomp.h
 
