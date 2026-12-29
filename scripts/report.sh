@@ -4,7 +4,7 @@ shopt -s nullglob
 files=("$1"/logs/*)
 (( ${#files[@]} > 0 )) || { echo "No run logs in $1/logs" >&2; exit 1; }
 printf 'Evidence in %s/logs\n' "$1"
-printf 'Each line is an attempt. Missing stages are untested. Host flag 1 alone does not establish compliance.\n'
+printf 'FULL HISTORY includes earlier failures and other images. Run ./check status for current results.\n'
 for f in "${files[@]}"; do
     awk '
         NR==1 { first=$0 }

@@ -1,5 +1,12 @@
 # Can a regular user run the site's Apptainer workloads?
 
+**You can compile and install Apptainer into your own directory without an existing Apptainer.** A system copy is used for comparisons. The ability to execute containers depends on host policy and helpers.
+
+- [FLEET.md — prerequisites, first installation and who needs privileges](FLEET.md#what-requires-privileges)
+- [After a passing login — current results and automated compute jobs](FLEET.md#after-a-passing-login)
+- [Rocky Linux, AlmaLinux, Ubuntu and Python builds](FLEET.md#typical-images-and-python)
+- [ADMIN.md — evaluate and test an RPM](ADMIN.md)
+
 **[Start here → START-HERE.md](START-HERE.md)**. SSH into your Linux host and paste this block into Bash in a writable project directory. The first command gets the scripts from this public repo. The last command downloads and verifies [Apptainer 1.6.1](https://github.com/apptainer/apptainer/releases/tag/v1.6.1) from the upstream GitHub release.
 
 ```bash
@@ -48,7 +55,8 @@ If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FI
 | `./check hello` | Runs a cow greeting and checks your UID inside the existing SIF with your private installation. The optional OpenSSL image also runs the compiled Go probe inside the container. |
 | `./check login` | Uses the existing SIF for one smoke test per runtime. Verifies the UID, user and mount namespaces and a writable bind. No builds or scheduler calls. |
 | `./check test` | Runs the full local comparison. Creates a small local SIF if needed, inventories features, saves separate logs and explains the result. |
-| `./check report` | Lists all attempted stages, failures, incomplete runs and the paths to comparison summaries. |
+| `./check status` | Displays latest evidence and creates a private site summary for the selected image. |
+| `./check report` | Lists all attempted stages, including earlier failures and other images. |
 
 If the login host restricts compilation, use `./check host` there first. On an approved build host, follow [START-HERE.md](START-HERE.md#5-verify-and-build) to stop after image creation. The optional batch build jobs run verification, the build and the full local comparison together. Return to the login host for `./check login` if permitted.
 

@@ -5,7 +5,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = """
-.gitignore check site.example.sh site-cases.example
+.gitignore check submit site.example.sh site-cases.example
+scripts/rpm.sh scripts/installed.sh scripts/apptainer-site.spec scripts/workloads.sh
+scripts/compute.sh jobs/compute.slurm jobs/compute.pbs src/status.py
 scripts/release.sh scripts/build.sh scripts/runtime.sh scripts/python.sh
 scripts/mpi.sh scripts/compare.sh scripts/report.sh
 src/fips.go src/fips_redhat.go src/mpi.c src/pack_python.py src/python_check.py
@@ -51,7 +53,7 @@ def render():
     parts.append("sha256sum -c <<'END_HASHES'\n")
     parts.extend(hashes)
     parts.append("""END_HASHES
-chmod 700 check scripts/report.sh jobs/*
+chmod 700 check submit scripts/report.sh jobs/*
 echo 'PASS setup'
 END_APPTAINER_KIT
 ```

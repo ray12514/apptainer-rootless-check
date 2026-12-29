@@ -1,0 +1,8 @@
+#!/bin/bash
+#PBS -N ap-local
+#PBS -l select=1:ncpus=2
+#PBS -l walltime=00:30:00
+#PBS -j oe
+set -eo pipefail
+cd "${PBS_O_WORKDIR:?Submit from kit root}"
+exec bash scripts/compute.sh "${AP_CHECK_TASK:-local}"

@@ -29,6 +29,8 @@ cat > '.gitignore' <<'END_FILE'
 /ap-build.[oe]*
 /ap-one.[oe]*
 /ap-two.[oe]*
+/ap-local.[oe]*
+*.rpm
 
 *.pem
 *.crt
@@ -57,6 +59,7 @@ case ${1:-help} in
 ./check squashfuse     Build a private SquashFUSE helper if needed
 ./check fips           Check the host and run just the Go FIPS probe
 ./check verify         Verify host, build prerequisites and reference Apptainer
+./check can-build      Check source build tools and FIPS without a runtime or reference
 ./check hello          Run a small cow greeting inside the user build's existing SIF
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
@@ -74,12 +77,19 @@ case ${1:-help} in
 ./check smoke          Check SIF execution, user namespaces and a writable bind
 ./check mpi-build      Compile the MPI proof with MPICC (default mpicc)
 ./check mpi 1|2        Run two ranks inside a one- or two-node allocation
-./check report         Summarize evidence in WORK/logs
+./check status         Latest results and a private site summary for the selected SIF
+./check report         Full history, including earlier attempts and old images
+./check rpm            Build and inspect a non-setuid evaluation RPM, no installation
+./check rpm-test       Verify a system RPM and exercise it as an ordinary user
+./check stage-images   Download Rocky 9, AlmaLinux 9 and Ubuntu 24.04 inputs
+./check matrix         Build and cross-run the staged inputs offline
+./check python-build   Test offline Python installs at runtime and in a recipe
+./check feature        Test a 1.6 feature by recovering a file from a tar data SIF
 See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
-    login|hello|fips|version|storage|linkage) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
+    login|hello|fips|version|storage|linkage|status|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
     build) [[ $# == 1 || ( $# == 2 && $2 == --recover ) ]] || die "Usage: ./check build [--recover]" ;;
     seccomp|squashfuse|verify|test|host|preflight|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
@@ -136,7 +146,20 @@ source "$ROOT/scripts/mpi.sh"
 
 # shellcheck source=scripts/compare.sh
 source "$ROOT/scripts/compare.sh"
+# shellcheck source=scripts/rpm.sh
+source "$ROOT/scripts/rpm.sh"
+source "$ROOT/scripts/installed.sh"
+source "$ROOT/scripts/workloads.sh"
 runtime_role=user
+
+if [[ $1 == status ]]; then
+    selected=
+    if [[ -f $IMAGE || -e $IMAGE_MANIFEST || -n ${SIF:-} ]]; then
+        selected=$(image_checksum)
+        verify "$IMAGE" "$selected"
+    fi
+    exec python3 -I -S "$ROOT/src/status.py" "$WORK" "$IMAGE" "$selected" "${COMPARE_SYSTEM:-1}"
+fi
 
 main() {
     printf 'stage=%s host=%s uid=%s utc=%s\n' "$stage_name" "$(hostname)" "$UID" "$(date -u +%FT%TZ)"
@@ -154,7 +177,7 @@ main() {
         return
     fi
     case $stage_name in
-        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|linkage|login|smoke)
+        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|linkage|login|smoke|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature)
             prepare_build_tmp ;;
     esac
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
@@ -191,6 +214,13 @@ print(sys.version, ssl.OPENSSL_VERSION)'
         login) login_check ;;
         test) compare_runtimes "${2:-0}" ;;
         version) audit_install ;;
+        rpm) build_rpm ;;
+        rpm-test) installed_test ;;
+        stage-images) stage_images ;;
+        matrix|python-build|feature) extra_workloads "$1" ;;
+        can-build)
+            printf 'existing_apptainer=%s (not required)\n' "$(type -P apptainer || echo absent)"
+            build_checks "$WORK/preflight-check" ;;
         build) build_install "${2:-}" ;;
         image) make_image ;;
         python-image) make_image python ;;
@@ -228,6 +258,60 @@ trap finish_log EXIT
 main "$@" 2>&1 | tee "$log"
 printf 'PASS %s\n' "$stage_name" | tee -a "$log"
 END_FILE
+cat > 'submit' <<'END_FILE'
+#!/usr/bin/env bash
+# A caller submits only the named job(s). The scheduler owns allocation and release.
+set -euo pipefail
+cd "$(dirname "$0")"
+usage() {
+    echo "Usage: ./submit [--dry-run] slurm|pbs local|one|two|both|images|python|feature [scheduler options...]"
+    echo "both submits one and two, with an afterok dependency. local runs the full non-MPI comparison."
+}
+dry=0
+if [[ ${1:-} == --dry-run ]]; then dry=1; shift; fi
+if [[ ${1:-} == --help ]]; then usage; exit; fi
+[[ $# -ge 2 && $1 =~ ^(slurm|pbs)$ && $2 =~ ^(local|one|two|both|images|python|feature)$ ]] || { usage >&2; exit 2; }
+scheduler=$1
+request=$2
+shift 2
+extra=("$@")
+submit_job() {
+    local task=$1 dependency=${2:-} file=$1 result
+    local -a command
+    if [[ $task != one && $task != two ]]; then file=compute; fi
+    if [[ $scheduler == slurm ]]; then
+        command=(sbatch --parsable)
+        if (( ${#extra[@]} )); then command+=("${extra[@]}"); fi
+        if [[ -n $dependency ]]; then command+=("--dependency=afterok:$dependency" --kill-on-invalid-dep=yes); fi
+        if [[ $file == compute ]]; then command+=("--export=ALL,AP_CHECK_TASK=$task"); fi
+    else
+        command=(qsub)
+        if (( ${#extra[@]} )); then command+=("${extra[@]}"); fi
+        if [[ -n $dependency ]]; then command+=(-W "depend=afterok:$dependency"); fi
+        if [[ $file == compute ]]; then command+=(-v "AP_CHECK_TASK=$task"); fi
+    fi
+    command+=("jobs/$file.$scheduler")
+    printf '%q ' "${command[@]}"; printf '\n'
+    if ((dry)); then submitted=12345; return; fi
+    unset AP_CHECK_TASK
+    result=$("${command[@]}")
+    printf 'Scheduler response for %s: %s\n' "$task" "$result"
+    submitted=${result%%;*}
+    if [[ $scheduler == slurm ]]; then
+        [[ $submitted =~ ^[0-9]+$ ]] || { echo "Unexpected Slurm ID. Check squeue before resubmitting." >&2; exit 1; }
+    else
+        [[ $submitted =~ ^[0-9]+([.][a-zA-Z0-9._-]+)?$ ]] || { echo "Unexpected PBS ID. Check qstat before resubmitting." >&2; exit 1; }
+    fi
+}
+if [[ $request == both ]]; then
+    submit_job one
+    submit_job two "$submitted"
+else
+    submit_job "$request"
+fi
+if ((dry)); then echo "Preview only. 12345 is a sample ID."
+else echo "Submission is not a test result. Check the scheduler and run ./check status after completion."; fi
+END_FILE
 cat > 'site.example.sh' <<'END_FILE'
 # shellcheck shell=bash
 # Copy to site.local.sh. Use this same configuration on the login node and in jobs.
@@ -253,6 +337,8 @@ export JOBS=2
 # export OVERLAY_MODE=driver
 # To include offline Python in the comparisons, stage wheels first.
 # export RUN_PYTHON=1
+# Optional single-UID retry only for ./check python-build. See FLEET.md.
+# export PYTHON_SINGLE_UID=1
 # Use your approved combined public CA bundle or leave unset for host detection.
 # export CA_BUNDLE=/shared/site/ca-bundle.pem
 
@@ -279,6 +365,518 @@ cat > 'site-cases.example' <<'END_FILE'
 # analysis|<sha256>|/shared/images/analysis.sif|/shared/tests/analysis.sh
 # gpu|<sha256>|/shared/images/accelerated.sif|/shared/tests/check-devices.sh|nv
 # solver|<sha256>|/shared/images/solver.sif
+END_FILE
+cat > 'scripts/rpm.sh' <<'END_FILE'
+# shellcheck shell=bash
+build_rpm() {
+    local cmd top
+    for cmd in rpmbuild rpm rpm2cpio cpio gcc pkg-config; do
+        command -v "$cmd" || die "RPM evaluation requires $cmd on a prepared RPM build host."
+    done
+    verify "$ROOT/dist/$ARCHIVE" "$SOURCE_SHA"
+    top=$(mktemp -d "$WORK/rpm.XXXXXXXX")
+    printf 'rpm_workspace=%s\n' "$top"
+    mkdir -p "$top"/{SOURCES,SPECS,BUILD,BUILDROOT,RPMS,SRPMS,tmp,payload}
+    cp "$ROOT/dist/$ARCHIVE" "$top/SOURCES/"
+    cp "$ROOT/scripts/apptainer-site.spec" "$top/SPECS/"
+    verify "$top/SOURCES/$ARCHIVE" "$SOURCE_SHA"
+    prepare_go
+    probe_fips "$top/fips-check"
+    export GIT_CEILING_DIRECTORIES=$top
+    rpmbuild --define "_topdir $top" --define "_tmppath $top/tmp" -ba "$top/SPECS/apptainer-site.spec"
+    audit_built_rpm "$top"
+}
+
+audit_built_rpm() {
+    local top=$1 file candidate modes config prefix=/opt/apptainer-site/$VERSION
+    local -a rpms
+    shopt -s nullglob
+    rpms=("$top"/RPMS/*/*.rpm)
+    [[ ${#rpms[@]} == 1 ]] || die "Expected exactly one binary RPM."
+    candidate=${rpms[0]}
+    [[ $(rpm -qp --qf '%{NAME}-%{VERSION}' "$candidate") == "apptainer-site-$VERSION" ]] ||
+        die "Unexpected name or version."
+    modes=$top/files.txt
+    rpm -qp --qf '[%{FILEMODES:perms} %{FILECAPS} %{FILENAMES}\n]' "$candidate" | tee "$modes"
+    if grep -Eq '^...[sS]|^......[sS]|/starter-suid$' "$modes" ||
+       ! awk '$2!="(none)" && $2 !~ /^\// {exit 1}' "$modes"; then
+        die "Privileged file, file capabilities or unexpected file metadata in RPM."
+    fi
+    rpm -qp --requires "$candidate" | tee "$top/requires.txt"
+    rpm -qp --scripts "$candidate" > "$top/scripts.txt"
+    [[ ! -s $top/scripts.txt ]] || die "Review unexpected installation scriptlets."
+    (cd "$top/payload" && rpm2cpio "$candidate" | cpio -idm --no-absolute-filenames)
+    for file in "$top/payload$prefix/bin/apptainer" "$top/payload$prefix/libexec/apptainer/bin/starter"; do
+        [[ -x $file ]] || die "Missing CLI or starter in RPM."
+        check_metadata "$file"
+        sha256sum "$file"
+    done
+    file=$top/payload$prefix/bin/apptainer
+    config=$top/payload/etc/opt/apptainer-site/$VERSION/apptainer/apptainer.conf
+    [[ -s $config && $("$file" --config "$config" buildcfg APPTAINER_SUID_INSTALL) == 0 &&
+        $("$file" --config "$config" version) == "$VERSION" ]] ||
+        die "RPM CLI failed the version or non-setuid check."
+    sha256sum "$candidate" "$top"/SRPMS/*.rpm | tee "$top/packages.sha256"
+    printf 'rpm_candidate=%s\nUnsigned evaluation package only. No installation or site approval performed.\n' "$candidate"
+}
+END_FILE
+cat > 'scripts/installed.sh' <<'END_FILE'
+# shellcheck shell=bash
+# Exercise exactly the installed package, not the private installation.
+installed_test() {
+    # runtime_helpers and container_test consume the caller's role.
+    # shellcheck disable=SC2034
+    local APP=${RPM_APPTAINER:-} runtime_role=system package lib pkgfile digest_before
+    local IMAGE=$IMAGE IMAGE_MANIFEST=$IMAGE_MANIFEST dir
+    if [[ -z $APP ]]; then APP=$(type -P apptainer || :); fi
+    [[ $APP == /* && -x $APP ]] || die "Set RPM_APPTAINER to the installed CLI's absolute path."
+    APP=$(readlink -f "$APP")
+    package=$(rpm -qf --qf '%{NAME}' "$APP") || die "No owning RPM for $APP."
+    printf 'installed_package=%s cli=%s\n' "$(rpm -q "$package")" "$APP"
+    rpm -q --qf 'vendor=%{VENDOR} arch=%{ARCH} source=%{SOURCERPM}\n' "$package"
+    rpm -V --noscripts "$package" || die "Installed files differ from RPM metadata. Review the changes."
+    "$APP" version
+    "$APP" buildcfg
+    lib=$("$APP" buildcfg LIBEXECDIR)
+    pkgfile=$lib/apptainer/bin/starter
+    [[ -x $pkgfile && ! -e $pkgfile-suid && $("$APP" buildcfg APPTAINER_SUID_INSTALL) == 0 ]] ||
+        die "Need a non-setuid RPM without a privileged starter."
+    [[ $(rpm -qf --qf '%{NAME}' "$pkgfile") == "$package" ]] || die "Unexpected owner of starter."
+    for pkgfile in "$APP" "$lib/apptainer/bin/starter"; do
+        [[ ! -u $pkgfile && ! -g $pkgfile ]] || die "Unexpected set-ID mode."
+        if command -v getcap >/dev/null; then
+            [[ -z $(getcap "$pkgfile") ]] || die "Unexpected file capabilities."
+        else echo "NOTICE getcap unavailable. File capabilities not checked."; fi
+    done
+    digest_before=$(sha256sum "$APP" "$lib/apptainer/bin/starter")
+    printf '%s\n' "$digest_before"
+    if [[ ! -e $IMAGE && -z ${SIF:-} && ! -e $IMAGE_MANIFEST && $PROOF_OPENSSL == 0 ]]; then
+        dir=$(mktemp -d "$WORK/rpm-test.XXXXXXXX")
+        IMAGE=$dir/first.sif
+        IMAGE_MANIFEST=$dir/first.sha256
+        mkdir "$dir/rootfs"
+        (populate_rootfs "$dir/rootfs")
+        "$APP" build --disable-cache --notest --mksquashfs-args='-processors 1 -comp gzip' "$IMAGE" "$dir/rootfs"
+        sha256sum "$IMAGE" | tee "$IMAGE_MANIFEST"
+    fi
+    container_test smoke
+    [[ $(sha256sum "$APP" "$lib/apptainer/bin/starter") == "$digest_before" ]] || die "Installed binary changed."
+}
+END_FILE
+cat > 'scripts/apptainer-site.spec' <<'END_FILE'
+# Site evaluation recipe. Build through ./check rpm for toolchain and payload checks.
+%global debug_package %{nil}
+%global _build_id_links none
+%define dest /opt/apptainer-site/%{version}
+%define cfg /etc/opt/apptainer-site/%{version}
+%define state /var/opt/apptainer-site/%{version}
+Name: apptainer-site
+Version: 1.6.1
+Release: 1%{?dist}
+Summary: Non-setuid Apptainer for site evaluation
+License: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSD-3-Clause-LBNL AND ISC AND MIT AND MPL-2.0 AND Unlicense
+URL: https://apptainer.org
+Source0: apptainer-%{version}.tar.gz
+BuildRequires: gcc
+BuildRequires: make
+BuildRequires: libseccomp-devel
+BuildRequires: pkgconfig
+Requires: squashfs-tools
+Requires: squashfuse
+
+%description
+Parallel installation for site testing. Uses the site's FUSE and SquashFS tools.
+The administrator controls activation through PATH or a module.
+
+%prep
+%setup -q -n apptainer-%{version}
+
+%build
+test "$GOFIPS140" = v1.0.0
+export GOPROXY=off GOTOOLCHAIN=local GOWORK=off
+export GIT_CEILING_DIRECTORIES="$(dirname "$PWD")"
+export GOFLAGS="$GOFLAGS -buildvcs=false"
+./mconfig --without-suid -V %{version} --prefix=%{dest} \
+    --sysconfdir=%{cfg} --localstatedir=%{state} --sharedstatedir=%{state}
+make -C builddir -j${GOMAXPROCS:-2}
+
+%install
+make -C builddir DESTDIR="%{buildroot}" install
+
+%files
+%{dest}
+%dir %{cfg}
+%config(noreplace) %{cfg}/apptainer
+%{state}
+%license LICENSE.md LICENSE_DEPENDENCIES.md LICENSE_THIRD_PARTY.md
+END_FILE
+cat > 'scripts/workloads.sh' <<'END_FILE'
+# shellcheck shell=bash
+# Fetch once on a connected host. The comparison never needs registry access.
+stage_images() {
+    local label uri temp dir file kind runtime
+    if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then check_system; runtime=$SYSTEM_BIN
+    else verify_install; runtime=$APP; fi
+    kind=${BASE_FORMAT:-auto}
+    if [[ $kind == auto ]]; then
+        if command -v skopeo >/dev/null; then kind=archive; else kind=sif; fi
+    fi
+    [[ $kind == archive || $kind == sif ]] || die "Use BASE_FORMAT=archive or sif."
+    mkdir -p "$WORK/bases"
+    for label in rocky alma ubuntu; do
+        case $label in
+            rocky) uri=${ROCKY_URI:-docker://docker.io/library/rockylinux:9} ;;
+            alma) uri=${ALMA_URI:-docker://docker.io/library/almalinux:9} ;;
+            ubuntu) uri=${UBUNTU_URI:-docker://docker.io/library/ubuntu:24.04} ;;
+        esac
+        [[ $uri =~ ^docker://[a-zA-Z0-9._:/-]+(@sha256:[0-9a-f]{64})?$ ]] ||
+            die "Use a docker:// reference without credentials."
+        dir=$WORK/bases/$label
+        if [[ -e $dir ]]; then
+            [[ $(cat "$dir/uri") == "$uri" ]] || die "Changed $label source. Use a fresh WORK."
+            (cd "$dir" && sha256sum -c input.sha256) || die "Staged $label input changed."
+            continue
+        fi
+        temp=$(mktemp -d "$WORK/bases/.stage.XXXXXXXX")
+        printf 'image_source=%s %s format=%s\n' "$label" "$uri" "$kind"
+        printf '%s\n' "$uri" > "$temp/uri"
+        if [[ $kind == archive ]]; then
+            file=input.tar
+            skopeo copy "$uri" "docker-archive:$temp/$file"
+        else
+            file=input.sif
+            "$runtime" pull --disable-cache "$temp/$file" "$uri"
+        fi
+        [[ -s $temp/$file ]] || die "Empty image input."
+        (cd "$temp" && sha256sum "$file" uri | tee input.sha256)
+        mv -T "$temp" "$dir"
+    done
+}
+
+workload_row() {
+    local name=$1
+    shift
+    if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then pair "$name" "$@"; return; fi
+    run_probe user "$comparison/$name.user.log" "$@"
+    if [[ ${probe_result:?run_probe must set probe_result} != PASS ]]; then failed=$((failed+1)); fi
+    total=$((total+1))
+    printf '| %s | UNTESTED | %s | Standalone |\n' "$name" "$probe_result" | tee -a "$summary"
+}
+
+workload_build() {
+    local output=$comparison/$1-${runtime_role:?}.sif
+    local -a build=(build --disable-cache --notest --mksquashfs-args='-processors 1 -comp gzip')
+    if [[ $1 == python && ${PYTHON_SINGLE_UID:-0} == 1 ]]; then
+        echo "Python recipe uses only the caller's UID mapping, with no external fakeroot command."
+        build+=(--ignore-subuid --ignore-fakeroot-command)
+    fi
+    "$APP" "${build[@]}" "$output" "$2"
+    "$APP" sif list "$output"
+    sha256sum "$output" | tee "$output.sha256"
+}
+
+workload_run() {
+    local label=$1 dir
+    local -a cli opts=(--userns --cleanenv --no-home --no-mount cwd --pwd /)
+    container_test smoke
+    dir=$(mktemp -d "$WORK/app.XXXXXXXX")
+    configure_exec "$dir"
+    if [[ $label == python ]]; then
+        "${cli[@]}" exec "${opts[@]}" "$IMAGE" python3 -I -S -c "$import_check"
+    else
+        # shellcheck disable=SC2016
+        "${cli[@]}" exec "${opts[@]}" "$IMAGE" /bin/sh -ec '
+            . /etc/os-release
+            echo "image_os=$ID image_version=$VERSION_ID"
+            case "$1:$ID:$VERSION_ID" in
+                rocky:rocky:9|rocky:rocky:9.*|alma:almalinux:9|alma:almalinux:9.*|ubuntu:ubuntu:24.04) ;;
+                *) exit 44 ;;
+            esac
+        ' check "$label"
+    fi
+}
+
+workload_sif() {
+    local label=$1 origin=$2 file=$3 sha
+    sha=$(digest "$file")
+    printf '%s  %s\n' "$sha" "$file" | tee -a "$comparison/images.sha256"
+    IMAGE=$file SIF=$file SIF_SHA256=$sha workload_row "$label-from-$origin" workload_run "$label"
+}
+
+cross_build() {
+    local label=$1 input=$2 side file
+    workload_row "$label-build" workload_build "$label" "$input"
+    for side in system user; do
+        file=$comparison/$label-$side.sif
+        [[ -s $file.sha256 ]] || continue
+        sha256sum -c "$file.sha256"
+        workload_sif "$label" "$side" "$file"
+    done
+}
+
+base_matrix() {
+    local label dir input
+    for label in rocky alma ubuntu; do
+        dir=$WORK/bases/$label
+        [[ -f $dir/input.sha256 ]] || die "Use ./check stage-images on the connected host first."
+        (cd "$dir" && sha256sum -c input.sha256) || die "Staged $label input changed."
+        [[ $(wc -l < "$dir/input.sha256") -eq 2 ]] || die "Unexpected input manifest."
+        if [[ -s $dir/input.tar ]]; then
+            grep -Eq '^[0-9a-f]{64}  input\.tar$' "$dir/input.sha256" || die "Unverified archive."
+        else
+            grep -Eq '^[0-9a-f]{64}  input\.sif$' "$dir/input.sha256" || die "Unverified SIF."
+        fi
+        printf 'image_source=%s %s\n' "$label" "$(cat "$dir/uri")" | tee -a "$comparison/sources.txt"
+        cp "$dir/input.sha256" "$comparison/$label.sha256"
+        if [[ -s $dir/input.tar ]]; then
+            input=docker-archive:$dir/input.tar
+        else
+            input=$dir/input.sif
+            workload_sif "$label" staged "$input"
+        fi
+        cross_build "$label" "$input"
+        (cd "$dir" && sha256sum -c "$comparison/$label.sha256")
+    done
+}
+
+python_recipe() {
+    # verify_image reads the caller's local manifest.
+    # shellcheck disable=SC2034
+    local IMAGE=$PYTHON_IMAGE IMAGE_MANIFEST=$PYTHON_MANIFEST
+    local import_check='import sys,ssl; sys.path.insert(0,"/opt/packages"); import idna; assert idna.__file__.startswith("/opt/packages/") and idna.encode("bücher.example")==b"xn--bcher-kva.example"; print(idna.__version__, idna.__file__, ssl.OPENSSL_VERSION)'
+    local recipe=$comparison/python.def
+    [[ -z ${SIF:-} ]] || die "python-build uses the kit Python fixture. For your own SIF use RUN_PYTHON=1 with ./check test."
+    verify "$ROOT/dist/$PIP_WHEEL" "$PIP_SHA"
+    verify "$ROOT/dist/$IDNA_WHEEL" "$IDNA_SHA"
+    if [[ ! -e $IMAGE ]]; then "$ROOT/check" python-image; fi
+    verify_image
+    sha256sum "$IMAGE" >> "$comparison/images.sha256"
+    workload_row python-install container_test python
+    cp "$ROOT/dist/$PIP_WHEEL" "$ROOT/dist/$IDNA_WHEEL" "$comparison/"
+    verify "$comparison/$PIP_WHEEL" "$PIP_SHA"
+    verify "$comparison/$IDNA_WHEEL" "$IDNA_SHA"
+    cat > "$recipe" <<EOF
+Bootstrap: localimage
+From: $IMAGE
+
+%files
+    $comparison/$PIP_WHEEL /opt/$PIP_WHEEL
+    $comparison/$IDNA_WHEEL /opt/$IDNA_WHEEL
+
+%post
+    python3 -I -S -c 'import sys,runpy; sys.path.insert(0,"/opt/$PIP_WHEEL"); runpy.run_module("pip",run_name="__main__")' --isolated --disable-pip-version-check --no-cache-dir install --no-index --no-deps --only-binary=:all: --target /opt/packages /opt/$IDNA_WHEEL
+EOF
+    sha256sum "$recipe" "$comparison/"*.whl >> "$comparison/images.sha256"
+    cross_build python "$recipe"
+}
+
+data_feature() {
+    local dir=$comparison/$runtime_role-data part
+    mkdir "$dir"
+    "$APP" build --data --mksquashfs-args='-processors 1 -comp gzip' "$dir/data.sif" "$comparison/inputs.tar.gz"
+    "$APP" sif list "$dir/data.sif" | tee "$dir/list"
+    part=$(awk '/FS [(]Squashfs/ {print $1}' "$dir/list")
+    [[ $part =~ ^[0-9]+$ ]] || die "Expected one SquashFS descriptor."
+    "$APP" sif dump "$part" "$dir/data.sif" > "$dir/data.sqfs"
+    unsquashfs -processors 1 -d "$dir/unpacked" "$dir/data.sqfs" marker
+    cmp "$comparison/marker" "$dir/unpacked/marker"
+    echo "Recovered the exact marker from the tar data partition."
+}
+
+extra_workloads() {
+    local comparison summary total=0 failed=0 user_path=$PATH system=UNTESTED
+    if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then check_system; system=$("$SYSTEM_BIN" version); fi
+    verify_install
+    # run_probe uses the caller's user_path for the private binary.
+    # shellcheck disable=SC2034
+    if [[ -f $WORK/squashfuse.sha256 ]]; then user_path=$WORK/squashfuse/bin:$PATH; fi
+    mkdir -p "$WORK/comparisons"
+    comparison=$(mktemp -d "$WORK/comparisons/$(date -u +%Y%m%dT%H%M%SZ)-$1-XXXXXXXX")
+    summary=$comparison/summary.md
+    printf 'Comparison summary %s\n' "$summary"
+    {
+        printf '# %s on %s\n\n' "$1" "$(hostname)"
+        printf 'System %s and user build %s. UID %s.\n\n' "$system" "$("$APP" version)" "$UID"
+        printf '| Workload | System | User | Result |\n| --- | --- | --- | --- |\n'
+    } | tee "$summary"
+    case $1 in
+        matrix) base_matrix ;;
+        python-build) python_recipe ;;
+        feature)
+            printf 'data-%s\n' "${comparison##*/}" > "$comparison/marker"
+            tar -C "$comparison" -czf "$comparison/inputs.tar.gz" marker
+            sha256sum "$comparison/inputs.tar.gz" > "$comparison/images.sha256"
+            workload_row tar-data data_feature ;;
+    esac
+    sha256sum -c "$comparison/images.sha256"
+    if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then check_system; fi
+    sha256sum -c "$WORK/installation.sha256"
+    printf '\n%d of %d rows passed. Review logs and images.sha256 in this directory.\n' "$((total-failed))" "$total" | tee -a "$summary"
+    ((failed == 0)) || die "Unmatched rows in $summary. Inspect reference and user logs separately."
+}
+END_FILE
+cat > 'scripts/compute.sh' <<'END_FILE'
+#!/usr/bin/env bash
+set -eo pipefail
+if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+case $1 in
+    local)
+        ./check storage
+        if [[ ${COMPARE_SYSTEM:-1} == 1 ]]; then ./check test; else ./check smoke; fi ;;
+    images) ./check matrix ;;
+    feature) ./check feature ;;
+    python) ./check python-build ;;
+    *) echo "Unrecognized compute task" >&2; exit 2 ;;
+esac
+END_FILE
+cat > 'jobs/compute.slurm' <<'END_FILE'
+#!/usr/bin/env bash
+#SBATCH --job-name=ap-local
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --time=00:30:00
+#SBATCH --output=ap-local-%j.log
+set -eo pipefail
+cd "${SLURM_SUBMIT_DIR:?Submit from kit root}"
+exec bash scripts/compute.sh "${AP_CHECK_TASK:-local}"
+END_FILE
+cat > 'jobs/compute.pbs' <<'END_FILE'
+#!/bin/bash
+#PBS -N ap-local
+#PBS -l select=1:ncpus=2
+#PBS -l walltime=00:30:00
+#PBS -j oe
+set -eo pipefail
+cd "${PBS_O_WORKDIR:?Submit from kit root}"
+exec bash scripts/compute.sh "${AP_CHECK_TASK:-local}"
+END_FILE
+cat > 'src/status.py' <<'END_FILE'
+"""Summarize existing evidence only. Never execute or source log contents."""
+from pathlib import Path
+from datetime import datetime, timezone
+import re
+import sys
+import tempfile
+
+STAGES = ("can-build", "preflight", "verify", "build", "image", "linkage", "hello", "login", "test", "test-1",
+          "test-2", "stage-images", "matrix", "python-image", "python", "python-build",
+          "feature", "rpm", "rpm-test", "storage", "smoke", "mpi-1", "mpi-2")
+SCOPED = {"image", "linkage", "hello", "login", "test", "test-1", "test-2",
+          "storage", "smoke", "mpi-1", "mpi-2"}
+CORE = {"verify", "build", "login", "test", "test-1", "test-2"}
+SHA = "[0-9a-f]{64}"
+
+
+def first(pattern, text, default=""):
+    match = re.search(pattern, text, re.M)
+    return match.group(1) if match else default
+
+
+def read_attempt(log):
+    text = log.read_text(errors="replace").rstrip()
+    stage = first(r"^stage=(\S+)", text.split("\n", 1)[0])
+    if stage not in STAGES:
+        return None
+    result = re.fullmatch(r"(PASS|FAIL) " + re.escape(stage) + r"(?: \(exit \d+\))?", text.split("\n")[-1])
+    selected = first(r"^selected_sif_sha256=(" + SHA + r")$", text)
+    if not selected:
+        selected = first(r"^SIF SHA-256 (" + SHA + r")\b", text)
+    if not selected:
+        selected = first(r"^(" + SHA + r")  /.*\.sif$", text)
+    return dict(stage=stage, result=result[1] if result else "INCOMPLETE",
+                host=first(r"^stage=\S+ host=(\S+)", text, "?"),
+                utc=first(r"^stage=.*? utc=(\S+)", text, "?"),
+                job=first(r"^slurm_job=(.*)", text, "unknown").replace(" pbs_job=", "/"),
+                flag=first(r"^host_fips=(\S+)", text, "unrecorded"),
+                selected=selected, path=log, text=text)
+
+
+def summarize(work, image, selected):
+    latest = {}
+    counts = {}
+    other = 0
+    logs = sorted((work / "logs").glob("*"), key=lambda p: (p.stat().st_mtime_ns, p.name))
+    for file in logs:
+        if not file.is_file():
+            continue
+        rec = read_attempt(file)
+        if not rec:
+            continue
+        stage = rec["stage"]
+        if stage in SCOPED and rec["selected"] and rec["selected"] != selected:
+            other += 1
+            continue
+        if stage in SCOPED and not rec["selected"] and rec["result"] == "PASS":
+            rec["result"] = "UNVERIFIED IMAGE"
+        latest[stage] = rec
+        counts[stage] = counts.get(stage, 0) + 1
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = ["# Apptainer site evidence", "", "Generated " + stamp, "",
+             "Primary image  " + str(image), "SHA-256  " + (selected or "no verified image"),
+             "", "Latest recorded attempt per stage in this WORK. Primary image checks are filtered by digest.",
+             "Other stages have separate inputs. See the logs for exact toolchains, images and settings.",
+             "Omitted earlier attempts ({}), runs on other primary images ({}). Run ./check report for history.".format(
+                 sum(counts.values()) - len(latest), other), "",
+             "| Stage | Result | Host | UTC | Host FIPS | Job Slurm/PBS |",
+             "| --- | --- | --- | --- | --- | --- |"]
+    detail = ["", "## Recorded binaries", ""]
+    for name in ("system.sha256", "installation.sha256"):
+        record = work / name
+        if record.is_file():
+            detail.extend("    " + line for line in record.read_text(errors="replace").splitlines())
+    for stage in STAGES:
+        rec = latest.get(stage)
+        if not rec:
+            if stage in CORE:
+                lines.append("| {} | UNTESTED | | | | |".format(stage))
+            continue
+        lines.append("| {stage} | {result} | {host} | {utc} | {flag} | {job} |".format(**rec))
+        text = rec["text"]
+        detail.extend(["", "## " + stage, "", "Log  " + str(rec["path"]), ""])
+        summary = first(r"^Comparison summary (.+)$", text)
+        if summary:
+            detail.append("Comparison  " + summary)
+        # Only quote the recorded result fields, never whole logs or shell settings.
+        for line in dict.fromkeys(text.splitlines()):
+            if re.match(r"^(?:PRETTY_NAME=|Existing Apptainer on PATH:|System .* and user build |"
+                        r"expected_version=|APPTAINER_SUID_INSTALL=|go version go|host_fips=|"
+                        r"go_fips_enabled=|fips_backend=|sha256_provider=|inside_image_fips_probe=|"
+                        r"image_probe_xpmem=|MPI_RESULT=|image_source=|rpm_candidate=|installed_package=|existing_apptainer=|"
+                        r"overlay_mode=|inside_uid=|root_filesystem=|Writable bind round trip|"
+                        r"selected_sif_sha256=|storage role=|ERROR |FATAL:|\| [\w-]+ \| |"
+                        r"Advertised commands|Helper names)", line):
+                detail.append("    " + line)
+    login = latest.get("login")
+    if login and login["result"] == "PASS":
+        lines.extend(["", "Login passed on this image. Both runtimes kept the host UID, changed namespaces and returned the writable bind."])
+        if login["text"].count("inside_image_fips_probe=passed") >= 2:
+            lines.append("Both login runs recorded the in-image FIPS probe passing.")
+    for stage in ("build", "can-build", "preflight", "verify"):
+        rec = latest.get(stage)
+        if rec and rec["result"] == "PASS":
+            mode = first(r"^(fips_backend=redhat-openssl openssl_fips_enabled=true.*|go_fips_enabled=true .*)$", rec["text"])
+            if mode:
+                lines.extend(["", "Host probe during " + stage + "  " + mode])
+                if "require_host_fips=0" in rec["text"]:
+                    lines.append("LAB ONLY. The host FIPS requirement was disabled.")
+                break
+    if not latest:
+        lines.extend(["", "No matching records found. Check WORK and the image settings."])
+    lines.extend(["", "FIPS evidence covers recorded host flags and probe processes only. Formal approval requires site review.",
+                  "A pass applies only to the tested workload. Inspect version, helper and policy differences before recommending deployment."])
+    return lines, detail
+
+
+if __name__ == "__main__":
+    if sys.argv[4:] == ["0"]:
+        CORE = {"preflight", "build", "smoke", "mpi-1", "mpi-2"}
+    work = Path(sys.argv[1])
+    lines, detail = summarize(work, sys.argv[2], sys.argv[3])
+    out = Path(tempfile.mkdtemp(prefix="site-evidence.", dir=str(work))) / "summary.md"
+    out.write_text("\n".join(lines + detail) + "\n")
+    print("\n".join(lines))
+    print("\nPrivate site summary", out)
 END_FILE
 cat > 'scripts/release.sh' <<'END_FILE'
 # shellcheck shell=bash
@@ -870,16 +1468,21 @@ verify_image() {
 
 # The calling probe owns the cli array. Never change the site's configuration.
 configure_exec() {
-    local scratch=$1
+    local scratch=$1 config=''
     cli=("$APP")
-    if [[ ${runtime_role:-user} == system ]]; then echo "overlay_mode=site"; return; fi
+    if [[ ${runtime_role:-user} == system ]]; then
+        if [[ ${stage_name:-} != rpm-test || ${RPM_OVERLAY_MODE:-site} == site ]]; then echo "overlay_mode=site"; return; fi
+        [[ $RPM_OVERLAY_MODE == driver ]] || die "Use RPM_OVERLAY_MODE=site or driver."
+        local OVERLAY_MODE=driver
+        config=$("$APP" buildcfg APPTAINER_CONF_FILE)
+    fi
     printf 'overlay_mode=%s\n' "${OVERLAY_MODE:-auto}"
     case ${OVERLAY_MODE:-auto} in
         auto) ;;
         driver)
             command -v fuse-overlayfs || die "Load fuse-overlayfs for OVERLAY_MODE=driver."
             sed 's/^enable overlay = yes$/enable overlay = driver/' \
-                "$PREFIX/etc/apptainer/apptainer.conf" > "$scratch/driver.conf"
+                "${config:-$PREFIX/etc/apptainer/apptainer.conf}" > "$scratch/driver.conf"
             grep -qx 'enable overlay = driver' "$scratch/driver.conf" || die "Unexpected overlay configuration."
             cli+=(--config "$scratch/driver.conf") ;;
         *) die "Use OVERLAY_MODE=auto or driver." ;;
@@ -1450,7 +2053,7 @@ shopt -s nullglob
 files=("$1"/logs/*)
 (( ${#files[@]} > 0 )) || { echo "No run logs in $1/logs" >&2; exit 1; }
 printf 'Evidence in %s/logs\n' "$1"
-printf 'Each line is an attempt. Missing stages are untested. Host flag 1 alone does not establish compliance.\n'
+printf 'FULL HISTORY includes earlier failures and other images. Run ./check status for current results.\n'
 for f in "${files[@]}"; do
     awk '
         NR==1 { first=$0 }
@@ -1799,17 +2402,26 @@ fi
 ./check mpi 2
 END_FILE
 sha256sum -c <<'END_HASHES'
-4aab248eb6f748a93d1ee83a140f82559ab8025bd9b43cf3d391cbcd205670bc  .gitignore
-34654261317c6b94d731b087a362c01e2583c6e6b1e40c6b8f8677a6f74f51c5  check
-a58db156f47a014338080a6a51ef6e961e68b8857458e2fb21027e5ebd505f3b  site.example.sh
+2c5201fea5f7cba631fbaa53626f146b238d8686b96d3b0ae546cff6739e28d7  .gitignore
+2cd8f99a26533c9b636ff28564bfabaeece2bcd5c2c13fc9dbbeb4589b05ec4a  check
+39186d42584448731958c824520296cbdd5fbf8a4b6a031d3e2df73f6e9a614c  submit
+98db1e611b9b9be803b05596ecdcd4680f6c400fb487dcbfbb76b91913b154dc  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
+e8b6dd77ba046540bd020408cad9f71aa4f7bc340356a9dfd39af8181a009ddb  scripts/rpm.sh
+fbe253d707428fbddb44992243b3ec70f04df9ba53c28abe317e68b730d14c44  scripts/installed.sh
+db37cb0b9b1ec84cad8909c60e1ada7887169b245461606d0a6a88c9d7a95b49  scripts/apptainer-site.spec
+5c4527c2c5b6591bf8669a01d420682be7dac1ae4f96d9531dde97af6fe25de0  scripts/workloads.sh
+b0deccf9252b9f81a57bd40b20197a43e6e15ae9bf3154c4482ef16d7114cc10  scripts/compute.sh
+b49933023a5e899c7297c1f0c44dbef2198817900672cb9ca43b70564383855e  jobs/compute.slurm
+954aff0fed664e56a8e97bc524fd8c1ee65d7a3c4fb6fe0fd2eac8e389ed548d  jobs/compute.pbs
+96a257975652320beff71f92813136afc6b3bec49fc9bff5d1841ec135b3167e  src/status.py
 b0fe86028c8a92a5969fb2776bd5f1504b57edf7f0cd81fdee782d1cf2f07be8  scripts/release.sh
 2a562d4bf0387c471a16fd58000a10d53fd0e54814301ce3802563cc7018bd89  scripts/build.sh
-0faf374b1c18eb9f7670bcbcdad45d4d373cc7072066b93eb4fa983c9a5b2a28  scripts/runtime.sh
+b15928b4df1a8486f07a5a41fff5907b67f3bf1ebb6e4089f3f1e226d95f87b2  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
 0b736d8199be0fb6ba0e28abc0faf9748296f775fd6fa179dafba403e70b1d36  scripts/mpi.sh
 5ec37b6a6587fbe081e4d48478f52188dbe199b51b24be14a1401aef6d785b64  scripts/compare.sh
-0f63bafbf72bfb80b36b748ffeb0360c6074b254437940c69e4ad0d1c0834d53  scripts/report.sh
+06456d7d40cebebaac45ede4202e5450d3393ac86daf859b99f88b818ee6ba63  scripts/report.sh
 cd870e5ba68966f2094ff1df7f989b6b1236ca9ee03779838b58d614bcf9bde0  src/fips.go
 22094967d020e0a1e6d8488389aa74a9d50350fb82831ca5f164635ba317123e  src/fips_redhat.go
 1f4ba500d8037fb7e7d228b44c600929d551a9a0d52f629f4abe0f4549837d6c  src/mpi.c
@@ -1822,7 +2434,7 @@ f5d59e83cd4fa7a1cbd1d4a307c37eae2f215f8af0ccefd5e4b9e4d4721776d3  jobs/one.slurm
 ace18f64a4ccd132bdc1fb05e94d6d870afe3f941492fb4db866380c21bbbc6f  jobs/two.slurm
 8e82f77b6d4a70be6d639c9895557f4fb29509c47de1afcbbfb8befbc159951d  jobs/two.pbs
 END_HASHES
-chmod 700 check scripts/report.sh jobs/*
+chmod 700 check submit scripts/report.sh jobs/*
 echo 'PASS setup'
 END_APPTAINER_KIT
 ```

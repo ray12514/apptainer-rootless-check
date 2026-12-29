@@ -186,16 +186,21 @@ verify_image() {
 
 # The calling probe owns the cli array. Never change the site's configuration.
 configure_exec() {
-    local scratch=$1
+    local scratch=$1 config=''
     cli=("$APP")
-    if [[ ${runtime_role:-user} == system ]]; then echo "overlay_mode=site"; return; fi
+    if [[ ${runtime_role:-user} == system ]]; then
+        if [[ ${stage_name:-} != rpm-test || ${RPM_OVERLAY_MODE:-site} == site ]]; then echo "overlay_mode=site"; return; fi
+        [[ $RPM_OVERLAY_MODE == driver ]] || die "Use RPM_OVERLAY_MODE=site or driver."
+        local OVERLAY_MODE=driver
+        config=$("$APP" buildcfg APPTAINER_CONF_FILE)
+    fi
     printf 'overlay_mode=%s\n' "${OVERLAY_MODE:-auto}"
     case ${OVERLAY_MODE:-auto} in
         auto) ;;
         driver)
             command -v fuse-overlayfs || die "Load fuse-overlayfs for OVERLAY_MODE=driver."
             sed 's/^enable overlay = yes$/enable overlay = driver/' \
-                "$PREFIX/etc/apptainer/apptainer.conf" > "$scratch/driver.conf"
+                "${config:-$PREFIX/etc/apptainer/apptainer.conf}" > "$scratch/driver.conf"
             grep -qx 'enable overlay = driver' "$scratch/driver.conf" || die "Unexpected overlay configuration."
             cli+=(--config "$scratch/driver.conf") ;;
         *) die "Use OVERLAY_MODE=auto or driver." ;;

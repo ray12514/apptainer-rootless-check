@@ -1,5 +1,7 @@
 # Build Apptainer directly on your HPC host
 
+**No existing Apptainer is required.** Use [First install on a fresh host](FLEET.md#first-install-on-a-fresh-host) to test the independent path. The steps below compare a new private installation against a site installation. Already passed login? [Check current results and automate compute jobs](FLEET.md#after-a-passing-login).
+
 Open this page in your browser and SSH into the target Linux host. **Copy the short Bash blocks below into that terminal, one at a time.** The host downloads the kit and Apptainer source directly from GitHub. No GitHub sign-in, manual file transfer or sudo is required.
 
 ## 1 Download the kit and Apptainer
@@ -104,8 +106,10 @@ Look for `MATCH` and `PASS login`. Both installations run the same SIF and check
 ## 7 Read the results
 
 ```bash
-./check report
+./check status
 ```
+
+The complete history from `./check report` includes unsuccessful early attempts. A later success does not remove them.
 
 Open the `summary.md` path printed beside the login check. Review hostnames, job IDs and paths before sharing. A login pass covers one workload on one host. Other features and formal FIPS approval remain open.
 
@@ -187,7 +191,7 @@ Look for `PASS linkage`, `inside_image_fips_probe=passed`, the cow, `PASS hello`
 if [[ -f site.local.sh && ${PROOF_OPENSSL:-0} == 1 && ${PROOF_GCC:-0} =~ ^[01]$ ]]; then
     choice="export PROOF_OPENSSL=1 PROOF_GCC=${PROOF_GCC:-0}"
     if [[ $(tail -n 1 site.local.sh) != "$choice" ]]; then printf '\n%s\n' "$choice" >> site.local.sh; fi
-    source ./site.local.sh && export WORKDIR && ./check storage && ./check report
+    source ./site.local.sh && export WORKDIR && ./check storage && ./check status
 fi
 ```
 
@@ -196,6 +200,8 @@ Check `selected-sif` and `selected_sif_sha256` against your passing login run. `
 **You can stop here on the login host.** [Continue on compute](#continue-on-compute) when ready. See [temporary storage](SITE.md#temporary-storage) if you saw `nodev`.
 
 ## Continue on compute
+
+For the simplest batch workflow, [submit the compute tests directly](FLEET.md#automated-compute-checks). The interactive check below is an alternative.
 
 Keep the existing installation. Skip the `jobs/build.*` scripts and `./check image`. Run the next block **inside an approved interactive compute allocation** in the shared kit directory. This is the broader local comparison without MPI. It uses scratch space and tests building and rebuilding separate small SIFs on that host.
 

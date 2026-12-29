@@ -13,6 +13,8 @@
 /ap-build.[oe]*
 /ap-one.[oe]*
 /ap-two.[oe]*
+/ap-local.[oe]*
+*.rpm
 
 *.pem
 *.crt

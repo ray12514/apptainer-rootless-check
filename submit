@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# A caller submits only the named job(s). The scheduler owns allocation and release.
+set -euo pipefail
+cd "$(dirname "$0")"
+usage() {
+    echo "Usage: ./submit [--dry-run] slurm|pbs local|one|two|both|images|python|feature [scheduler options...]"
+    echo "both submits one and two, with an afterok dependency. local runs the full non-MPI comparison."
+}
+dry=0
+if [[ ${1:-} == --dry-run ]]; then dry=1; shift; fi
+if [[ ${1:-} == --help ]]; then usage; exit; fi
+[[ $# -ge 2 && $1 =~ ^(slurm|pbs)$ && $2 =~ ^(local|one|two|both|images|python|feature)$ ]] || { usage >&2; exit 2; }
+scheduler=$1
+request=$2
+shift 2
+extra=("$@")
+submit_job() {
+    local task=$1 dependency=${2:-} file=$1 result
+    local -a command
+    if [[ $task != one && $task != two ]]; then file=compute; fi
+    if [[ $scheduler == slurm ]]; then
+        command=(sbatch --parsable)
+        if (( ${#extra[@]} )); then command+=("${extra[@]}"); fi
+        if [[ -n $dependency ]]; then command+=("--dependency=afterok:$dependency" --kill-on-invalid-dep=yes); fi
+        if [[ $file == compute ]]; then command+=("--export=ALL,AP_CHECK_TASK=$task"); fi
+    else
+        command=(qsub)
+        if (( ${#extra[@]} )); then command+=("${extra[@]}"); fi
+        if [[ -n $dependency ]]; then command+=(-W "depend=afterok:$dependency"); fi
+        if [[ $file == compute ]]; then command+=(-v "AP_CHECK_TASK=$task"); fi
+    fi
+    command+=("jobs/$file.$scheduler")
+    printf '%q ' "${command[@]}"; printf '\n'
+    if ((dry)); then submitted=12345; return; fi
+    unset AP_CHECK_TASK
+    result=$("${command[@]}")
+    printf 'Scheduler response for %s: %s\n' "$task" "$result"
+    submitted=${result%%;*}
+    if [[ $scheduler == slurm ]]; then
+        [[ $submitted =~ ^[0-9]+$ ]] || { echo "Unexpected Slurm ID. Check squeue before resubmitting." >&2; exit 1; }
+    else
+        [[ $submitted =~ ^[0-9]+([.][a-zA-Z0-9._-]+)?$ ]] || { echo "Unexpected PBS ID. Check qstat before resubmitting." >&2; exit 1; }
+    fi
+}
+if [[ $request == both ]]; then
+    submit_job one
+    submit_job two "$submitted"
+else
+    submit_job "$request"
+fi
+if ((dry)); then echo "Preview only. 12345 is a sample ID."
+else echo "Submission is not a test result. Check the scheduler and run ./check status after completion."; fi

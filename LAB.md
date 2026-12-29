@@ -2,6 +2,20 @@
 
 **28–29 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
 
+## Clean AlmaLinux build and installed RPMs
+
+On 29 December the AlmaLinux 9 x86_64 build environment had no Apptainer on PATH and `rpm -q apptainer` reported it absent. UID 1001 had no effective capabilities, no network and no FUSE device. The outer runtime denied `unshare -Ur -m true`. [The source build check](FLEET.md#first-install-on-a-fresh-host) still reported `existing_apptainer=absent` and `PASS can-build`. This separates the ability to compile from permission to execute a container.
+
+The unprivileged account compiled Apptainer 1.6.1 and produced an [evaluation RPM and source RPM](ADMIN.md#build-a-separate-candidate) using the verified release and upstream Go 1.26.12. The first audit tried to open the future installation's configuration under `/etc/opt`. It stopped before installation. The corrected audit used the configuration extracted from the package. Rechecking that payload and its CLI, starter, privilege bits and Go metadata succeeded.
+
+In a separate disposable AlmaLinux environment the admin step installed the distribution's `apptainer-1.6.1-1.el9.x86_64` from EPEL without `apptainer-suid`. The isolated lab also installed the locally built, hash-checked `apptainer-site-1.6.1-1.el9.x86_64` under `/opt`. Both packages remained available. These are two packages of the same release.
+
+The nested runtime test enabled FUSE and namespaces in the outer lab, with no network, no effective capabilities and no-new-privileges. The default EPEL overlay path built a SIF but its shell failed with `invalid argument`. With a per-run FUSE overlay driver, UID 1001 used the site package to create a SIF, then executed the same bytes through both packages. The digest before and after was `92e5c3f8665ef17e9ff0dae4ea942456072f579dcab682532c1c49014ac4d0d6`. Both reported `APPTAINER_SUID_INSTALL=0`, preserved UID 1001, changed both namespaces, returned the bind challenge and printed `PASS rpm-test`. The EPEL binary also recovered a known file byte for byte from a tar-based data SIF.
+
+With CPython 3.11.13 and the EPEL runtime, installing the staged idna 3.22 wheel into a writable bind succeeded. The default definition build failed when the nested environment denied `newgidmap`. The single-UID option built a new SIF offline. The resulting workload imported `/opt/packages/idna/__init__.py`, passed the functional check and ran as UID 1001. This exercise used the recipe functions with the installed runtime. Both directions of the full distribution matrix and scheduler submissions were tested with simulated commands. The three public base image pulls and actual cluster jobs still require on-site tests.
+
+The lab used the explicit lab-only host gate setting because its kernel did not expose the host FIPS flag. The native Go probe ran in FIPS mode. These unsigned locally built RPMs are evaluation artifacts only. The kit publishes the recipe and checks. This evidence does not approve a deployment, cover SUSE or attest to a Cray site's crypto configuration.
+
 ## Isolated probe linkage
 
 An offline Linux test used a compiler wrapper that added a test-only shared library to a Go 1.26.12 probe. With the module directory visible the original probe passed. Without that directory the loader reported `libproofextra.so => not found`. Using the [separate GCC probe](START-HERE.md#cray-xpmem) removed the dependency. The new probe ran without that directory and reported native FIPS mode enabled and the expected SHA-256 result. The original file hash and compiler setting were unchanged.

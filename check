@@ -14,6 +14,7 @@ case ${1:-help} in
 ./check squashfuse     Build a private SquashFUSE helper if needed
 ./check fips           Check the host and run just the Go FIPS probe
 ./check verify         Verify host, build prerequisites and reference Apptainer
+./check can-build      Check source build tools and FIPS without a runtime or reference
 ./check hello          Run a small cow greeting inside the user build's existing SIF
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
@@ -31,12 +32,19 @@ case ${1:-help} in
 ./check smoke          Check SIF execution, user namespaces and a writable bind
 ./check mpi-build      Compile the MPI proof with MPICC (default mpicc)
 ./check mpi 1|2        Run two ranks inside a one- or two-node allocation
-./check report         Summarize evidence in WORK/logs
+./check status         Latest results and a private site summary for the selected SIF
+./check report         Full history, including earlier attempts and old images
+./check rpm            Build and inspect a non-setuid evaluation RPM, no installation
+./check rpm-test       Verify a system RPM and exercise it as an ordinary user
+./check stage-images   Download Rocky 9, AlmaLinux 9 and Ubuntu 24.04 inputs
+./check matrix         Build and cross-run the staged inputs offline
+./check python-build   Test offline Python installs at runtime and in a recipe
+./check feature        Test a 1.6 feature by recovering a file from a tar data SIF
 See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
-    login|hello|fips|version|storage|linkage) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
+    login|hello|fips|version|storage|linkage|status|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
     build) [[ $# == 1 || ( $# == 2 && $2 == --recover ) ]] || die "Usage: ./check build [--recover]" ;;
     seccomp|squashfuse|verify|test|host|preflight|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
@@ -93,7 +101,20 @@ source "$ROOT/scripts/mpi.sh"
 
 # shellcheck source=scripts/compare.sh
 source "$ROOT/scripts/compare.sh"
+# shellcheck source=scripts/rpm.sh
+source "$ROOT/scripts/rpm.sh"
+source "$ROOT/scripts/installed.sh"
+source "$ROOT/scripts/workloads.sh"
 runtime_role=user
+
+if [[ $1 == status ]]; then
+    selected=
+    if [[ -f $IMAGE || -e $IMAGE_MANIFEST || -n ${SIF:-} ]]; then
+        selected=$(image_checksum)
+        verify "$IMAGE" "$selected"
+    fi
+    exec python3 -I -S "$ROOT/src/status.py" "$WORK" "$IMAGE" "$selected" "${COMPARE_SYSTEM:-1}"
+fi
 
 main() {
     printf 'stage=%s host=%s uid=%s utc=%s\n' "$stage_name" "$(hostname)" "$UID" "$(date -u +%FT%TZ)"
@@ -111,7 +132,7 @@ main() {
         return
     fi
     case $stage_name in
-        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|linkage|login|smoke)
+        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|linkage|login|smoke|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature)
             prepare_build_tmp ;;
     esac
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
@@ -148,6 +169,13 @@ print(sys.version, ssl.OPENSSL_VERSION)'
         login) login_check ;;
         test) compare_runtimes "${2:-0}" ;;
         version) audit_install ;;
+        rpm) build_rpm ;;
+        rpm-test) installed_test ;;
+        stage-images) stage_images ;;
+        matrix|python-build|feature) extra_workloads "$1" ;;
+        can-build)
+            printf 'existing_apptainer=%s (not required)\n' "$(type -P apptainer || echo absent)"
+            build_checks "$WORK/preflight-check" ;;
         build) build_install "${2:-}" ;;
         image) make_image ;;
         python-image) make_image python ;;

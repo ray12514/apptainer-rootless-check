@@ -22,6 +22,8 @@ export JOBS=2
 # export OVERLAY_MODE=driver
 # To include offline Python in the comparisons, stage wheels first.
 # export RUN_PYTHON=1
+# Optional single-UID retry only for ./check python-build. See FLEET.md.
+# export PYTHON_SINGLE_UID=1
 # Use your approved combined public CA bundle or leave unset for host detection.
 # export CA_BUNDLE=/shared/site/ca-bundle.pem
 
