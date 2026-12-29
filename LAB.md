@@ -2,6 +2,16 @@
 
 **28–29 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
 
+## Version recovery inside a clone
+
+Using the default `work/` inside a Git clone, Apptainer's unmodified `mconfig` wrote the enclosing kit revision `465a788` into the Makefile, although the verified source archive contained `VERSION=1.6.1`. Earlier lab builds placed `WORK` outside the clone and missed this case.
+
+The [recovery test](START-HERE.md#recover-an-unexpected-apptainer-version) used that real Makefile and a simulated failed installation reporting its value. A second checkout updated with `git pull --ff-only` recognized the earlier commit and printed `version_issue=kit-git`. The old installation and probe remained intact during compilation. The backup copies matched the originals byte for byte.
+
+The replacement was a full Apptainer build from the verified archive. UID 1001 built and installed it using upstream Go 1.26.12, private libseccomp and executable `WORKDIR` scratch with `/tmp` mounted `noexec`. The installed CLI and `buildcfg PACKAGE_VERSION` both reported `1.6.1`. The check found no file capabilities, and `APPTAINER_SUID_INSTALL=0`. A second recovery attempt stopped without changing the recorded files. The replacement built a SIF and verified its digest.
+
+The lab VM lacked the host FIPS flag, so this rehearsal used `REQUIRE_HOST_FIPS=0`. It covered version selection, recovery, installation and SIF creation. On-site FIPS, login and compute checks remain separate.
+
 ## Build with noexec on tmp
 
 On 29 December the lab mounted `/tmp` with `noexec`. A Go test run failed with `fork/exec /tmp/go-build…/exe/fips: permission denied`. The same program ran after selecting private scratch under [`WORKDIR`](START-HERE.md#build-with-workdir). Directing scratch back to the restricted mount made the kit stop before compilation. The mount stayed `noexec` throughout.
