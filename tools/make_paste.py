@@ -8,7 +8,7 @@ FILES = """
 .gitignore check site.example.sh site-cases.example
 scripts/release.sh scripts/build.sh scripts/runtime.sh scripts/python.sh
 scripts/mpi.sh scripts/compare.sh scripts/report.sh
-src/fips.go src/mpi.c src/pack_python.py src/python_check.py
+src/fips.go src/fips_redhat.go src/mpi.c src/pack_python.py src/python_check.py
 jobs/build.slurm jobs/build.pbs jobs/one.slurm jobs/one.pbs jobs/two.slurm jobs/two.pbs
 """.split()
 

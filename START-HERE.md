@@ -61,6 +61,8 @@ Run this step where the site allows compilation. Leave `SIF` unset to create a s
 
 **If verification fails on `seccomp.h` or `libseccomp.pc`**, see [Fix a missing seccomp.h](#fix-a-missing-seccomph). You can keep your existing checkout, Go compiler and work directory.
 
+**If you saw `go_fips_enabled=false module=v1.0.0`**, use [Check Go FIPS](#check-go-fips) below.
+
 After `PASS verify`, build Apptainer under your own account.
 
 ```bash
@@ -113,6 +115,23 @@ git pull --ff-only &&
 ```
 
 Look for `PASS seccomp` and `PASS verify`. Resume [step 5](#5-verify-and-build) at `./check build`. No edits to `site.local.sh` are needed. The kit builds [private libseccomp](SITE.md#private-libseccomp) inside `WORK` and keeps seccomp support enabled.
+
+## Check Go FIPS
+
+If you have Red Hat Go 1.26.10 and the earlier check stopped at `go_fips_enabled=false module=v1.0.0`, **keep the site Go compiler and the existing libseccomp build**. In a new session, return to the same kit directory and run `source ./site.local.sh` first. In the same session, just copy this block.
+
+```bash
+git pull --ff-only &&
+./check fips &&
+./check verify
+```
+
+The first check compiles a small probe and prints the relevant Go build settings. It needs no new dependency downloads. The full verification runs only if that check passes.
+
+- **Red Hat Go 1.26** can use OpenSSL. Look for `fips_backend=redhat-openssl openssl_fips_enabled=true` and `PASS fips`. In this case `go_native_fips_enabled=false` is expected. The module version alone says which Go code was built.
+- **Upstream Go** must still show `go_fips_enabled=true module=v1.0.0` and `PASS fips`.
+- **After `PASS verify`**, resume [step 5](#5-verify-and-build) at `./check build`. The kit also checks the installed CLI and starter.
+- **If either check fails**, stop. Keep host FIPS enabled and leave `GODEBUG` and `GOLANG_FIPS` alone. Share only the `checking_fips_backend=`, `fips_backend=`, `sha256_provider=` and first error lines that appear, with any site paths removed. See [what the checks measure](SITE.md#fips-evidence-and-the-go-toolchain).
 
 ## Other ways to get the kit
 

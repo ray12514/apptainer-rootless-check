@@ -2,6 +2,14 @@
 
 **28–29 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
 
+## Red Hat Go 1.26.10 provider probe
+
+The signed AlmaLinux 9.8 Go RPMs reported `go1.26.10 (Red Hat 1.26.10-1.el9_8)`. The original native-only check printed `go_fips_enabled=false module=v1.0.0` even when the process requested OpenSSL FIPS. The compiled settings included cgo, `strictfipsruntime` and `GOFIPS140=v1.0.0-c2097c7c`, with no native FIPS-on default.
+
+The revised probe ran as UID 1001 on AlmaLinux 9 with the OpenSSL 3.5.5 FIPS provider installed. It rejected the inactive backend. With OpenSSL FIPS required for the isolated test process, it reported `openssl_fips_enabled=true go_native_fips_enabled=false` and verified both the vendor OpenSSL SHA-256 implementation and the expected digest. Upstream Go 1.26.12 separately passed the native probe.
+
+The lab VM lacked the kernel FIPS flag. The default `./check fips` correctly stopped there. These separate provider tests do not establish host compliance or a Red Hat Go build of Apptainer on a qualified system. Use [Check Go FIPS](START-HERE.md#check-go-fips) on site.
+
 ## Build without system libseccomp development files
 
 On 29 December the compiler reproduced `seccomp.h: No such file or directory`. The system Apptainer was available and `pkg-config` could not find libseccomp. UID 1001 built a private static libseccomp 2.6.2. Apptainer 1.6.1 then configured with `libseccomp+headers... yes`, passed the installation checks, built a SIF and matched the system runtime in `./check login`. Neither the CLI nor the starter required a shared libseccomp at runtime.

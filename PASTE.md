@@ -55,6 +55,7 @@ case ${1:-help} in
 ./check fetch [--go] [--python] [--squashfuse] [--seccomp]   Stage verified inputs
 ./check seccomp        Build private libseccomp headers and a static library
 ./check squashfuse     Build a private SquashFUSE helper if needed
+./check fips           Check the host and run just the Go FIPS probe
 ./check verify         Verify host, build prerequisites and reference Apptainer
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
@@ -73,7 +74,7 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
-    login) [[ $# == 1 ]] || die "Usage: ./check login" ;;
+    login|fips) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
     seccomp|squashfuse|verify|test|host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
 esac
@@ -126,6 +127,7 @@ main() {
         seccomp) build_seccomp ;;
         squashfuse) build_squashfuse ;;
         host) runtime_checks ;;
+        fips) prepare_go; probe_fips "$WORK/preflight-check" ;;
         preflight|verify)
             if [[ $1 == verify ]]; then resolve_system; fi
             runtime_checks
@@ -354,6 +356,14 @@ prepare_go() {
         export GOEXPERIMENT="${GOEXPERIMENT:+$GOEXPERIMENT,}strictfipsruntime"
     fi
     gv=$(go env GOVERSION)
+    go_release=$gv
+    go_backend=go-native
+    # Select the probe before compiling. Never retry a failed check with
+    # a different provider or change the host's crypto settings.
+    if [[ $gv == go1.26.*" (Red Hat "* && $(go env GOOS) == linux ]]; then
+        go_backend=redhat-openssl
+    fi
+    printf 'checking_fips_backend=%s\n' "$go_backend"
     [[ $gv =~ ^go([0-9]+)\.([0-9]+)\.([0-9]+)($|[-+ ]) ]] || die "Unrecognized Go release $gv"
     (( BASH_REMATCH[1] > 1 || BASH_REMATCH[2] > 26 || (BASH_REMATCH[2] == 26 && BASH_REMATCH[3] >= 10) )) ||
         die "Apptainer $VERSION requires at least Go 1.26.10"
@@ -362,11 +372,38 @@ prepare_go() {
 }
 
 check_metadata() {
-    local out
+    local out settings
     out=$(go version -m "$1")
-    printf '%s\n' "$out" | awk 'NR==1 || $1=="build" && $2 ~ /^(GOFIPS140|DefaultGODEBUG|GOEXPERIMENT|CGO_ENABLED|-tags)=/'
-    grep -Eq 'GOFIPS140=v1\.0\.0(-[[:alnum:]]+)?$' <<<"$out" || die "Unexpected Go crypto module in $1"
-    grep -Eq 'DefaultGODEBUG=([^,]*,)*fips140=on(,|$)' <<<"$out" || die "No compiled FIPS-on default in $1"
+    settings=$(awk '$1=="build" && $2 ~ /^(GOFIPS140|DefaultGODEBUG|GOEXPERIMENT|CGO_ENABLED|GOOS|-tags)=/ {print $2}' <<<"$out")
+    printf '%s\n%s\n' "${out%%$'\n'*}" "$settings"
+    grep -Eq '^GOFIPS140=v1\.0\.0(-[[:alnum:]]+)?$' <<<"$settings" || die "Unexpected Go crypto module in $1"
+    if [[ $go_backend == redhat-openssl ]]; then
+        [[ ${out%%$'\n'*} == *": $go_release "* ]] || die "Unexpected Red Hat Go release in $1"
+        if ! grep -qx 'GOOS=linux' <<<"$settings" || ! grep -qx 'CGO_ENABLED=1' <<<"$settings"; then
+            die "Red Hat Go requires Linux and cgo in $1"
+        fi
+        if ! grep -Eq '^GOEXPERIMENT=([^,]+,)*strictfipsruntime(,|$)' <<<"$settings" ||
+           ! grep -Eq ' X:([^, ]+,)*strictfipsruntime(,|$)' <<<"${out%%$'\n'*}"; then
+            die "Missing strictfipsruntime in $1"
+        fi
+        if grep -Eq '^(DefaultGODEBUG=([^,]+,)*fips140=|GOEXPERIMENT=([^,]+,)*nostrictfipsruntime(,|$)|-tags=([^,]+,)*(no_openssl|purego|gocrypt|msan|cmd_go_bootstrap)(,|$))' <<<"$settings"; then
+            die "Go build settings conflict with the Red Hat OpenSSL backend in $1"
+        fi
+        # Look for the linked Go function even in stripped binaries. OpenSSL
+        # loads dynamically, so ldd alone cannot establish its inclusion.
+        LC_ALL=C grep -aFq 'vendor/github.com/golang-fips/openssl/v2.Init' "$1" ||
+            die "Missing Red Hat OpenSSL initialization code in $1"
+    else
+        grep -Eq '^DefaultGODEBUG=([^,]*,)*fips140=on(,|$)' <<<"$settings" || die "No compiled FIPS-on default in $1"
+    fi
+}
+
+probe_fips() {
+    local probe=$1 source_file=$ROOT/src/fips.go
+    if [[ $go_backend == redhat-openssl ]]; then source_file=$ROOT/src/fips_redhat.go; fi
+    go build -trimpath -buildmode=pie -o "$probe" "$source_file"
+    check_metadata "$probe"
+    "$probe" || die "The $go_backend probe failed. Keep host FIPS enabled. See START-HERE.md under Check Go FIPS."
 }
 
 # Apptainer's Go bindings use pkg-config. Its mconfig also needs -L flags
@@ -433,9 +470,7 @@ build_checks() {
     printf '#include <linux/capability.h>\n' | gcc -E -x c - >/dev/null ||
         die "Missing Linux development headers (linux/capability.h)."
     probe_seccomp
-    go build -trimpath -buildmode=pie -o "$probe" "$ROOT/src/fips.go"
-    "$probe"
-    check_metadata "$probe"
+    probe_fips "$probe"
 }
 
 audit_install() {
@@ -904,7 +939,7 @@ login_check() {
     sha256sum -c "$comparison/images.sha256" "$comparison/binaries.sha256"
     for side in system user; do
         printf '\n%s runtime\n\n' "$side" >> "$summary"
-        grep -E '^(inside_uid=|root_filesystem=|Writable bind round trip passed)' \
+        grep -E '^(inside_uid=|root_filesystem=|go_fips_enabled=|fips_backend=|sha256_provider=|Writable bind round trip passed)' \
             "$comparison/userns-rw-bind.$side.log" | sed 's/^/    /' >> "$summary" || :
     done
     if ((failed)); then die "Login check failed. Review both logs in $comparison."; fi
@@ -1054,7 +1089,7 @@ compare_runtimes() {
         printf '\n**%d of %d paired checks passed on both runtimes.**\n\n' "$((total-failed))" "$total"
         if grep -q '^inside_uid=' "$comparison/userns-rw-bind.user.log"; then
             printf 'User build evidence from the namespace probe\n\n'
-            grep -E '^(inside_uid=|root_filesystem=|go_fips_enabled=|Writable bind round trip passed)' "$comparison/userns-rw-bind.user.log" | sed 's/^/    /'
+            grep -E '^(inside_uid=|root_filesystem=|go_fips_enabled=|fips_backend=|sha256_provider=|Writable bind round trip passed)' "$comparison/userns-rw-bind.user.log" | sed 's/^/    /'
             echo
         fi
         if ((nodes)); then
@@ -1113,6 +1148,37 @@ func main() {
 @TAB@enabled, version := fips140.Enabled(), fips140.Version()
 @TAB@fmt.Printf("go_fips_enabled=%t module=%s sha256=%x\n", enabled, version, sha256.Sum256([]byte("abc")))
 @TAB@if !enabled || version != "v1.0.0" {
+@TAB@@TAB@os.Exit(1)
+@TAB@}
+}
+END_FILE
+sed $'s/@TAB@/\t/g' > 'src/fips_redhat.go' <<'END_FILE'
+// Compiled explicitly only with Red Hat Go 1.26 on Linux. In this toolchain
+// crypto/boring.Enabled delegates to crypto/internal/backend.Enabled, which
+// reports whether the OpenSSL backend initialized in FIPS mode.
+package main
+
+import (
+@TAB@"crypto/boring"
+@TAB@"crypto/fips140"
+@TAB@"crypto/sha256"
+@TAB@"fmt"
+@TAB@"os"
+@TAB@"reflect"
+)
+
+func main() {
+@TAB@enabled, native, version := boring.Enabled(), fips140.Enabled(), fips140.Version()
+@TAB@h := sha256.New()
+@TAB@provider := reflect.Indirect(reflect.ValueOf(h)).Type().PkgPath()
+@TAB@h.Write([]byte("abc"))
+@TAB@digest := fmt.Sprintf("%x", h.Sum(nil))
+@TAB@fmt.Printf("fips_backend=redhat-openssl openssl_fips_enabled=%t go_native_fips_enabled=%t module=%s\n", enabled, native, version)
+@TAB@fmt.Printf("sha256_provider=%s sha256=%s\n", provider, digest)
+@TAB@if !enabled || native || version != "v1.0.0" ||
+@TAB@@TAB@provider != "vendor/github.com/golang-fips/openssl/v2" ||
+@TAB@@TAB@digest != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+@TAB@@TAB@fmt.Fprintln(os.Stderr, "Red Hat Go did not confirm the expected OpenSSL FIPS backend and SHA-256 result.")
 @TAB@@TAB@os.Exit(1)
 @TAB@}
 }
@@ -1397,17 +1463,18 @@ fi
 END_FILE
 sha256sum -c <<'END_HASHES'
 4aab248eb6f748a93d1ee83a140f82559ab8025bd9b43cf3d391cbcd205670bc  .gitignore
-34b95cb5c702b429c016e0e622edda22ac037dc164ebdea04aa3c2285fe6d43e  check
+f089663381fc6eb1653d3a3fc86dd4aa0ebed9ef60819b7025fb408474e4794c  check
 ef2e15986c3b3a41685ac48fd42e89d472bca5c5d3edfbf01bc6e17d0176b16d  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
 b0fe86028c8a92a5969fb2776bd5f1504b57edf7f0cd81fdee782d1cf2f07be8  scripts/release.sh
-795a317ed1ea2d7c6a11578773040b321144a936d1d7746c2ee267b5d2660dde  scripts/build.sh
+34f5f8fa457370a69105efb4fa41100582f8f0a0a5ceadcbac89720cd9a416e6  scripts/build.sh
 97fba7c51224f7e56d79b0e336eab3d392698175ed2dea97f0ab92514e95cf54  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
 ac56cfcbf961bf59d0629d2be89a1c4b3045bf181da2c389d53effc1e7fb9c9d  scripts/mpi.sh
-7d60ab9820d4a59e5e199c804ef25754afcb2421cbbf8cbb21f39ab667ec104c  scripts/compare.sh
+f9d40ddedb707487d91f1c841422ac0c4269d7fe3dd4411ab5ef96d9a3291e51  scripts/compare.sh
 312788c577b07def9277fa5b35bba04932ec6e7ebbcb180555d741ed90a48194  scripts/report.sh
 cd870e5ba68966f2094ff1df7f989b6b1236ca9ee03779838b58d614bcf9bde0  src/fips.go
+22094967d020e0a1e6d8488389aa74a9d50350fb82831ca5f164635ba317123e  src/fips_redhat.go
 1f4ba500d8037fb7e7d228b44c600929d551a9a0d52f629f4abe0f4549837d6c  src/mpi.c
 f84157cbfa495f8f6f438dabf45450fd4e8cf1d068b12ead8cc4879cd9659a6c  src/pack_python.py
 b812686125014aa668a411d2aac2b56a2b3b24dc93c660e8ae3f52147159853a  src/python_check.py

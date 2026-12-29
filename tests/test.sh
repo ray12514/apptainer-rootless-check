@@ -43,12 +43,55 @@ printf '%s\n' '-----BEGIN CERTIFICATE-----' '-----BEGIN PRIVATE KEY-----' > "$WO
 if (CA_BUNDLE="$WORK/invalid.pem" select_ca) >/dev/null 2>&1; then die "Private key bundle accepted"; fi
 if (CA_BUNDLE="$WORK/data" select_ca) >/dev/null 2>&1; then die "Non-PEM bundle accepted"; fi
 go() { cat "$WORK/meta"; }
+go_backend=go-native
 printf 'build GOFIPS140=v1.0.0-c2097c7c\nbuild DefaultGODEBUG=fips140=on\n' > "$WORK/meta"
 check_metadata fixture
 for meta in 'build GOFIPS140=v1.0.0' 'build DefaultGODEBUG=fips140=on'; do
     printf '%s\n' "$meta" > "$WORK/meta"
     if (check_metadata fixture) >/dev/null 2>&1; then die "Incomplete metadata accepted"; fi
 done
+
+# The vendor path must be bound to this toolchain, strict cgo settings
+# and linked OpenSSL code. Metadata alone never makes the probe pass.
+(
+    go_release='go1.26.10 (Red Hat 1.26.10-1.el9_8)'
+    fixture=$WORK/vendor
+    printf '%s\n' 'vendor/github.com/golang-fips/openssl/v2.Init' > "$fixture"
+    cat > "$WORK/vendor.meta" <<EOF
+$fixture: $go_release X:strictfipsruntime
+build -tags=seccomp,fips140v1.0
+build GOEXPERIMENT=strictfipsruntime
+build CGO_ENABLED=1
+build GOFIPS140=v1.0.0-c2097c7c
+build GOOS=linux
+EOF
+    cp "$WORK/vendor.meta" "$WORK/meta"
+    if (check_metadata "$fixture") >/dev/null 2>&1; then die "Vendor settings accepted as native"; fi
+    go_backend=redhat-openssl
+    check_metadata "$fixture"
+    for change in '/GOEXPERIMENT=/d' '/GOFIPS140=/d' 's/ X:strictfipsruntime/ X:other/' 's/CGO_ENABLED=1/CGO_ENABLED=0/' \
+                  's/Red Hat/Other/' 's/seccomp/seccomp,no_openssl/' 's/linux/windows/' \
+                  's/strictfipsruntime/nostrictfipsruntime/' 's/v1.0.0-/v1.1.0-/'; do
+        sed "$change" "$WORK/vendor.meta" > "$WORK/meta"
+        if (check_metadata "$fixture") >/dev/null 2>&1; then die "Invalid metadata accepted: $change"; fi
+    done
+    cp "$WORK/vendor.meta" "$WORK/meta"
+    echo 'build DefaultGODEBUG=fips140=on' >> "$WORK/meta"
+    if (check_metadata "$fixture") >/dev/null 2>&1; then die "Conflicting FIPS defaults accepted"; fi
+    cp "$WORK/vendor.meta" "$WORK/meta"
+    if (check_metadata "$WORK/data") >/dev/null 2>&1; then die "Missing vendor code accepted"; fi
+    printf '#!/usr/bin/env bash\n# vendor/github.com/golang-fips/openssl/v2.Init\necho openssl_fips_enabled=false\nexit 1\n' > "$fixture"
+    chmod 700 "$fixture"
+    go() {
+        case "$1" in
+            build) [[ $* == *"/src/fips_redhat.go" ]] || die "Expected the vendor probe" ;;
+            version) cat "$WORK/meta" ;;
+        esac
+    }
+    if (probe_fips "$fixture") > "$WORK/rejected" 2>&1; then die "Inactive provider accepted"; fi
+    grep -qx 'openssl_fips_enabled=false' "$WORK/rejected"
+    grep -q 'redhat-openssl probe failed' "$WORK/rejected"
+)
 
 # Mock scheduler front ends only. The actual two-rank check runs in integration.sh.
 unset SLURM_JOB_ID PBS_JOBID MPI_LAUNCHER SRUN_MPI

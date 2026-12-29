@@ -139,7 +139,7 @@ login_check() {
     sha256sum -c "$comparison/images.sha256" "$comparison/binaries.sha256"
     for side in system user; do
         printf '\n%s runtime\n\n' "$side" >> "$summary"
-        grep -E '^(inside_uid=|root_filesystem=|Writable bind round trip passed)' \
+        grep -E '^(inside_uid=|root_filesystem=|go_fips_enabled=|fips_backend=|sha256_provider=|Writable bind round trip passed)' \
             "$comparison/userns-rw-bind.$side.log" | sed 's/^/    /' >> "$summary" || :
     done
     if ((failed)); then die "Login check failed. Review both logs in $comparison."; fi
@@ -289,7 +289,7 @@ compare_runtimes() {
         printf '\n**%d of %d paired checks passed on both runtimes.**\n\n' "$((total-failed))" "$total"
         if grep -q '^inside_uid=' "$comparison/userns-rw-bind.user.log"; then
             printf 'User build evidence from the namespace probe\n\n'
-            grep -E '^(inside_uid=|root_filesystem=|go_fips_enabled=|Writable bind round trip passed)' "$comparison/userns-rw-bind.user.log" | sed 's/^/    /'
+            grep -E '^(inside_uid=|root_filesystem=|go_fips_enabled=|fips_backend=|sha256_provider=|Writable bind round trip passed)' "$comparison/userns-rw-bind.user.log" | sed 's/^/    /'
             echo
         fi
         if ((nodes)); then

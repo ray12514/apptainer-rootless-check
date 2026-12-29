@@ -12,6 +12,8 @@ When you see `Verified`, **[continue at step 2](START-HERE.md#2-load-your-site-e
 
 If `./check verify` stops at `seccomp.h: No such file or directory`, [build the missing libseccomp development files without sudo](START-HERE.md#fix-a-missing-seccomph).
 
+If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FIPS provider and retry](START-HERE.md#check-go-fips). The kit recognizes the Red Hat Go 1.26 OpenSSL backend.
+
 **Why this can work.** The compiler only needs write access to the user's own directories. At execution time Linux user namespaces let Apptainer assemble a private mount view without granting host root privileges. SquashFUSE can expose the filesystem in the SIF. The program still runs under the user's host UID. The site controls whether namespaces, FUSE, user binds and execution from shared storage are allowed. See the [upstream namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html).
 
 ## Prepare once
@@ -19,7 +21,7 @@ If `./check verify` stops at `seccomp.h: No such file or directory`, [build the 
 1. Use the download block above on the target host. Optional flags for `./check fetch` include `--go` for Linux x86_64 Go, `--python` for the test wheels and `--squashfuse` for the helper source. Existing archives are checked and reused.
 2. Load the site Apptainer and build modules. Copy `site.example.sh` to `site.local.sh` and edit the module lines and paths for the cluster. Run `source ./site.local.sh` in Bash before manual commands. Batch jobs source this file themselves.
 3. The system reference defaults to `apptainer` on PATH. If necessary, set `SYSTEM_APPTAINER` to the absolute site binary. Keep the same module and path across nodes. Use a fresh private `WORK` per build, defaulting to `work/` under the kit. Keep the kit and `WORK` at the same absolute paths across nodes.
-4. Use an approved Go 1.26.10+ toolchain. Set `export USE_STAGED_GO=1` to select the staged Go. Default `REQUIRE_HOST_FIPS=1` stops if the host flag is missing or off. For a clearly labeled lab only, `REQUIRE_HOST_FIPS=0` leaves the Go module and FIPS-on build checks in place. A successful test is evidence for the tested configuration. Formal compliance requires separate review.
+4. Use an approved Go 1.26.10+ toolchain. Set `export USE_STAGED_GO=1` to select the staged Go. Default `REQUIRE_HOST_FIPS=1` stops if the host flag is missing or off. For a clearly labeled lab only, `REQUIRE_HOST_FIPS=0` leaves the module, provider and binary checks in place. A successful test is evidence for the tested configuration. Formal compliance requires separate review.
 5. Start with the site SquashFUSE module if available. If the helper is missing, run `./check squashfuse` on an approved build host before verification. This optional step [builds the helper privately](SITE.md#private-squashfuse-helper). You can also run it after an overlay failure and repeat `./check test` without rebuilding Apptainer.
 
 [Site requirements and troubleshooting](SITE.md) cover RHEL/SUSE prerequisites, CA bundles, filesystem constraints and MPI settings. [Lab results](LAB.md) describe what has already run.
@@ -28,6 +30,7 @@ If `./check verify` stops at `seccomp.h: No such file or directory`, [build the 
 
 | Step | What it establishes |
 | --- | --- |
+| `./check fips` | Optional isolated check of the host and the Go crypto provider. It runs automatically during verification and build. |
 | `./check verify` | Checks the system executable, real user and mount namespace creation, access to FUSE, image tools, source hashes, C headers, and a compiled Go FIPS probe. Validates configured image hashes, workload paths and optional Python inputs. Records the system path, digest and build configuration. |
 | `./check build` | Builds from vendored sources with `--without-suid` under `$WORK/install`. Checks ownership, set-ID bits, absence of starter-suid, file capabilities if getcap is available, and Go metadata on the CLI and starter. |
 | `./check image` | Builds a new local SIF offline. Skip this step when supplying a trusted SIF and digest. |

@@ -56,6 +56,14 @@ prepare_go() {
         export GOEXPERIMENT="${GOEXPERIMENT:+$GOEXPERIMENT,}strictfipsruntime"
     fi
     gv=$(go env GOVERSION)
+    go_release=$gv
+    go_backend=go-native
+    # Select the probe before compiling. Never retry a failed check with
+    # a different provider or change the host's crypto settings.
+    if [[ $gv == go1.26.*" (Red Hat "* && $(go env GOOS) == linux ]]; then
+        go_backend=redhat-openssl
+    fi
+    printf 'checking_fips_backend=%s\n' "$go_backend"
     [[ $gv =~ ^go([0-9]+)\.([0-9]+)\.([0-9]+)($|[-+ ]) ]] || die "Unrecognized Go release $gv"
     (( BASH_REMATCH[1] > 1 || BASH_REMATCH[2] > 26 || (BASH_REMATCH[2] == 26 && BASH_REMATCH[3] >= 10) )) ||
         die "Apptainer $VERSION requires at least Go 1.26.10"
@@ -64,11 +72,38 @@ prepare_go() {
 }
 
 check_metadata() {
-    local out
+    local out settings
     out=$(go version -m "$1")
-    printf '%s\n' "$out" | awk 'NR==1 || $1=="build" && $2 ~ /^(GOFIPS140|DefaultGODEBUG|GOEXPERIMENT|CGO_ENABLED|-tags)=/'
-    grep -Eq 'GOFIPS140=v1\.0\.0(-[[:alnum:]]+)?$' <<<"$out" || die "Unexpected Go crypto module in $1"
-    grep -Eq 'DefaultGODEBUG=([^,]*,)*fips140=on(,|$)' <<<"$out" || die "No compiled FIPS-on default in $1"
+    settings=$(awk '$1=="build" && $2 ~ /^(GOFIPS140|DefaultGODEBUG|GOEXPERIMENT|CGO_ENABLED|GOOS|-tags)=/ {print $2}' <<<"$out")
+    printf '%s\n%s\n' "${out%%$'\n'*}" "$settings"
+    grep -Eq '^GOFIPS140=v1\.0\.0(-[[:alnum:]]+)?$' <<<"$settings" || die "Unexpected Go crypto module in $1"
+    if [[ $go_backend == redhat-openssl ]]; then
+        [[ ${out%%$'\n'*} == *": $go_release "* ]] || die "Unexpected Red Hat Go release in $1"
+        if ! grep -qx 'GOOS=linux' <<<"$settings" || ! grep -qx 'CGO_ENABLED=1' <<<"$settings"; then
+            die "Red Hat Go requires Linux and cgo in $1"
+        fi
+        if ! grep -Eq '^GOEXPERIMENT=([^,]+,)*strictfipsruntime(,|$)' <<<"$settings" ||
+           ! grep -Eq ' X:([^, ]+,)*strictfipsruntime(,|$)' <<<"${out%%$'\n'*}"; then
+            die "Missing strictfipsruntime in $1"
+        fi
+        if grep -Eq '^(DefaultGODEBUG=([^,]+,)*fips140=|GOEXPERIMENT=([^,]+,)*nostrictfipsruntime(,|$)|-tags=([^,]+,)*(no_openssl|purego|gocrypt|msan|cmd_go_bootstrap)(,|$))' <<<"$settings"; then
+            die "Go build settings conflict with the Red Hat OpenSSL backend in $1"
+        fi
+        # Look for the linked Go function even in stripped binaries. OpenSSL
+        # loads dynamically, so ldd alone cannot establish its inclusion.
+        LC_ALL=C grep -aFq 'vendor/github.com/golang-fips/openssl/v2.Init' "$1" ||
+            die "Missing Red Hat OpenSSL initialization code in $1"
+    else
+        grep -Eq '^DefaultGODEBUG=([^,]*,)*fips140=on(,|$)' <<<"$settings" || die "No compiled FIPS-on default in $1"
+    fi
+}
+
+probe_fips() {
+    local probe=$1 source_file=$ROOT/src/fips.go
+    if [[ $go_backend == redhat-openssl ]]; then source_file=$ROOT/src/fips_redhat.go; fi
+    go build -trimpath -buildmode=pie -o "$probe" "$source_file"
+    check_metadata "$probe"
+    "$probe" || die "The $go_backend probe failed. Keep host FIPS enabled. See START-HERE.md under Check Go FIPS."
 }
 
 # Apptainer's Go bindings use pkg-config. Its mconfig also needs -L flags
@@ -135,9 +170,7 @@ build_checks() {
     printf '#include <linux/capability.h>\n' | gcc -E -x c - >/dev/null ||
         die "Missing Linux development headers (linux/capability.h)."
     probe_seccomp
-    go build -trimpath -buildmode=pie -o "$probe" "$ROOT/src/fips.go"
-    "$probe"
-    check_metadata "$probe"
+    probe_fips "$probe"
 }
 
 audit_install() {
