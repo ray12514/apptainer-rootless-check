@@ -1,5 +1,7 @@
 # Build Apptainer directly on your HPC host
 
+**[README.md](README.md) is the fleet runbook.** This page is the reference for individual build steps and troubleshooting.
+
 **Already compared both SIFs and only Private failed on plain?** For the required OpenSSL backend error, open [NATIVE-BUILD.md → Rebuild and test both images](NATIVE-BUILD.md#rebuild-and-test-both-images).
 
 **Already passed `./finish login`?** [Test the prebuilt RPM on that image](RPM-DISCOVERY.md#resume-after-a-passing-login) before compute. If you have only run `./check login`, first [record the paired login](FINISH.md#1-resume-on-the-login-node).

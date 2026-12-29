@@ -1,57 +1,128 @@
-# Can a regular user run the site's Apptainer workloads?
+# Apptainer across HPC systems
 
-**Private build failed only on the plain SIF with an OpenSSL error?** [NATIVE-BUILD.md → Rebuild and test both images](NATIVE-BUILD.md#rebuild-and-test-both-images) uses the same Red Hat Go 1.26 compiler and creates a second private Apptainer.
+**Use this README as the runbook on every machine.** The question is whether a user can run the distribution package and a private non-setuid build on the same FIPS-enabled host, with the installed Apptainer as the baseline. Each result describes a specific executable, configuration, image and node class.
 
-**Passed `./finish login`?** [RPM-DISCOVERY.md → Resume after a passing login](RPM-DISCOVERY.md#resume-after-a-passing-login) tests the prebuilt RPM beside the site and private copies before compute. It uses your existing image, saves a private site record and stops. [Test the RPM first on a fresh host](RPM-DISCOVERY.md#test-the-rpm-first-on-another-system) needs no prior build.
+| Phase | What runs | What it establishes |
+| --- | --- | --- |
+| 1. System | The site's existing Apptainer | What works today |
+| 2. Distribution RPM | A signed package extracted into private storage | Whether those packaged binaries run here without rebuilding them |
+| 3. Our build | Apptainer 1.6.1 built from verified source in a fresh private prefix | Whether the account can build it and run the identical workload |
 
-**Passed `./check login` only?** [FINISH.md → Resume on the login node](FINISH.md#1-resume-on-the-login-node) records the existing installation for comparison. For PBS use [the PBS job sequence](FLEET.md#automated-compute-checks).
+The same SIF and launch checks apply to all three. A missing compiler, unavailable package or absent system installation leaves its own result visible. No sudo, system RPM transaction or batch submission occurs. The standard output is **one private `fleet-results/REPORT.md`** plus a portable JSON record per trial.
 
-**First visit to a system? Open [SURVEY.md → Copy this block](SURVEY.md#copy-this-block).** Copy the one Bash block and paste it on the login node. It records what is installed, what the application team can supply and which host changes need site authority. Repeat unchanged in a compute allocation. No prior checkout or setup needed.
+## Continue an existing three-way comparison
 
-**Deciding whether to upgrade?** See [UPGRADE.md — 1.3.6 through 1.6.1](UPGRADE.md) for capabilities and actual test results, and [PATCHES.md — security coverage and backports](PATCHES.md) for package-specific checks.
+In the checkout where `./try-rpm summary` showed both images, use a short alias such as `site01`. Keep that alias for this system. The import reads the saved evidence, including the native rebuild when present. It starts no containers and makes no downloads beyond the Git update.
 
-**You can compile and install Apptainer into your own directory without an existing Apptainer.** A system copy is used for comparisons. The ability to execute containers depends on host policy and helpers.
+```bash
+git pull --ff-only &&
+export WORKDIR &&
+./fleet collect site01
+```
 
-- [HISTORY.md — older systems, Go requirements by release and the FIPS incidents](HISTORY.md)
-- [RPM-FIPS.md — inspect the installed or proposed package offline](RPM-FIPS.md)
-- [FLEET.md — prerequisites, first installation and who needs privileges](FLEET.md#what-requires-privileges)
-- [After a passing login — current results and automated compute jobs](FLEET.md#after-a-passing-login)
-- [ASSESS.md — which login, build and compute hosts are candidates](ASSESS.md)
-- [PACKAGES.md — compare installed and available RHEL or SUSE versions](PACKAGES.md)
-- [RESEARCH.md — Cray and other MPI profiles, Python bases, LAMMPS and fabric checks](RESEARCH.md)
-- [Rocky Linux, AlmaLinux, Ubuntu and Python builds](FLEET.md#typical-images-and-python)
-- [ADMIN.md — evaluate and test an RPM](ADMIN.md)
+**Only if the private build failed on plain with the required OpenSSL backend error and you have not run the native rebuild yet**, use this block instead. It keeps the original result and retests the same images with a second private build using the same Red Hat Go 1.26 compiler. Run the collection even if a launch failed.
 
-**[Ready to build → START-HERE.md](START-HERE.md)**. SSH into your Linux host and paste this block into Bash in a writable project directory. The first command gets the scripts from this public repo. The last command downloads and verifies [Apptainer 1.6.1](https://github.com/apptainer/apptainer/releases/tag/v1.6.1) from the upstream GitHub release.
+```bash
+git pull --ff-only &&
+export WORKDIR &&
+{
+    ./rebuild-native
+    ./fleet collect site01
+}
+```
+
+## Run on a new system
+
+On the login node, start in a writable project directory on executable storage. This is the standard sequence on RHEL, compatible EL hosts and SUSE. Use a different alias for each machine. Keep your preloaded modules. You need Bash, Python 3.6 or newer and Git for the entry point.
 
 ```bash
 git clone https://github.com/ray12514/apptainer-rootless-check.git &&
 cd apptainer-rootless-check &&
-./check fetch
+cp site.example.sh site.local.sh
 ```
 
-When you see `Verified`, **[continue at step 2](START-HERE.md#2-load-your-site-environment)** to check your host and build as a regular user. Stop after image creation or run `./check login` to compare both installations on the same host with the same SIF. Save compute testing for later.
+Only change the inputs below when required. Keep site-specific values in the private `site.local.sh`. The script loads it automatically.
 
-If `./check login` reports `the required OpenSSL backend is unavailable`, [make a second SIF locally and run a cow greeting](START-HERE.md#test-the-openssl-image). Keep the original image and installed binaries.
+| Input | Default and allowed site variations |
+| --- | --- |
+| RPM source | On supported EL9 x86_64 hosts the kit checks the pinned Fedora EPEL 9 Apptainer 1.6.1-1 package. EPEL is a supplemental repository. For SUSE, other OS releases or a different site channel, supply the matching signed RPM and trusted digest below. Without a suitable source, phase 2 records BLOCKED. No EL9 package is selected automatically for SUSE. |
+| Compiler | Use the preloaded compiler. The source requires Go 1.26.10 or later. Load a compatible module when needed. Where allowed, `export USE_STAGED_GO=1` selects the kit's pinned upstream toolchain on Linux x86_64. The report records the embedded Go separately for each binary. |
+| Storage | The kit uses `BUILD_TMPDIR`, then `WORKDIR`, then private work storage. Select an executable path if `/tmp` is `noexec`. A `nodev` warning alone does not establish a failed launch. |
+| Image | Leave `SIF` unset for a small plain SIF created once per trial. To test **the exact same bytes across sites**, supply a trusted, compatible SIF and its SHA-256 below. The shell challenge needs `/bin/sh`, `id`, `readlink` and `cat`. |
+| Overlay | Keep the defaults for the first run. If testing `export OVERLAY_MODE=driver`, use a separate run. The command applies that choice to all three phases and records a block where a runtime cannot use the temporary configuration. |
+| Other inputs | Set `SYSTEM_APPTAINER` only to select a different existing CLI. Use `CA_BUNDLE` for an approved public CA bundle if downloads need it. Missing libseccomp development metadata triggers a verified private build of libseccomp. |
 
-If `/usr/bin/proof-fips` cannot load `libxpmem.so.0`, use [START-HERE.md → Cray XPMEM](START-HERE.md#cray-xpmem). After a successful EL9 login test, [save the image choice for compute jobs](START-HERE.md#save-the-image-choice).
+<details>
+<summary>Optional settings for a local distribution RPM or shared SIF</summary>
 
-If you see `Unexpected Apptainer version` after installation, [inspect the private executable and recover a Git version mismatch](START-HERE.md#recover-an-unexpected-apptainer-version) from the same checkout.
+Use the relevant pair in `site.local.sh`. Replace the example paths and digest strings. Obtain the trusted hashes independently. A local RPM must have a signature recognized by the host and a compatible relocatable layout. `rpm`, `rpm2cpio` and GNU `cpio` suffice for the package step. DNF and Zypper are not required for extraction.
 
-If you see `Permission denied` under `/tmp`, [build with WORKDIR](START-HERE.md#build-with-workdir) from the same checkout.
+```bash
+export FLEET_RPM_PATH=/absolute/path/to/apptainer.rpm
+export FLEET_RPM_SHA256=replace_with_trusted_lowercase_sha256
+```
 
-If `./check verify` stops at `seccomp.h: No such file or directory`, [build the missing libseccomp development files without sudo](START-HERE.md#fix-a-missing-seccomph).
+```bash
+export SIF=/absolute/path/to/shared.sif
+export SIF_SHA256=replace_with_trusted_lowercase_sha256
+```
 
-If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FIPS provider](START-HERE.md#check-go-fips). Red Hat Go 1.26 and 1.27 use different provider checks.
+</details>
 
-**Why this can work.** The compiler only needs write access to the user's own directories. At execution time Linux user namespaces let Apptainer assemble a private mount view without granting host root privileges. SquashFUSE can expose the filesystem in the SIF. The program still runs under the user's host UID. The site controls whether namespaces, FUSE, user binds and execution from shared storage are allowed. See the [upstream namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html).
+**Run the three phases.** Replace `site02` with the alias for this machine. Reuse this command from the checkout for each fresh trial. It can take several minutes.
+
+```bash
+export WORKDIR &&
+./fleet run site02
+```
+
+The kit records the initial inventory, checks the host FIPS flag, tests the system and the RPM, then builds and tests our copy. The first usable builder can assemble the control SIF. If a later builder supplies the image, the kit retries any earlier phase blocked only by image creation. The source build itself has no dependency on an installed Apptainer. The kit preserves all earlier work directories. A nonzero exit can indicate a partial run with usable records. Read the printed table and the named private logs.
+
+## Combine the results
+
+Use one checkout on an approved reporting machine. Transfer only the desired JSON files from each machine's `fleet-results/` directory using your normal internal transfer method. Keep the original filenames and site aliases. The files contain software versions, hashes and test results. Keep them private. Never put them in the public repository.
+
+```bash
+mkdir -p -m 700 fleet-results
+```
+
+After placing the JSON files there, run this offline.
+
+```bash
+./fleet report
+```
+
+Open **`fleet-results/REPORT.md`**. The report combines all records in that directory, checks their digests and removes identical copies. To select particular runs, pass their JSON paths after `./fleet report`. A checksum detects accidental changes. It cannot authenticate a file's sender. Raw logs, full paths and the original binaries remain on each machine.
+
+| RPM vs our build | Meaning on one image |
+| --- | --- |
+| MATCH | Both passed with comparable settings. Each preserved the nonzero UID, created user and mount namespaces, and returned the writable bind challenge. |
+| DIFFER | One passed and the other failed. Read the failure and compare package release, embedded Go, provider and storage. |
+| BOTH FAIL | Neither passed the launch. |
+| MIXED | Different hosts or unconfirmed or different overlay selections limit the comparison. |
+| OPEN | A phase was blocked or untested. |
+
+The system column stays independent. The report retains a failed original build when a native rebuild succeeds. Compare full SIF digests across sites. Two locally generated plain images use the same recipe but may contain different host libraries. This login report covers the specified workload. Python installs, single-node and two-node MPI, fabric use and LAMMPS need separate measurements.
+
+## Why the upgrade became difficult
+
+A private source installation writes to directories owned by the user. Compilers, development headers, libseccomp and filesystem helpers can often come from an application team. Linux [user namespaces](https://apptainer.org/docs/admin/main/user_namespace.html) allow a process to create its own mount view while retaining its host identity. The site controls kernel limits, device access and mount policy. A failed namespace or FUSE test warrants checking local access and node class before attributing it to a missing administrator change.
+
+The general FIPS issue affected particular binaries and image libraries. In [the EPEL investigation](https://bugzilla.redhat.com/show_bug.cgi?id=2437258#c82), the starter looked for a particular version of `libcrypto` inside the container. [Apptainer 1.5.2 changed the Red Hat Go build settings](https://github.com/apptainer/apptainer/pull/3579) to give a clearer strict-mode failure. [Some images still failed](https://bugzilla.redhat.com/show_bug.cgi?id=2437258#c81). The Go compiler loaded in your shell cannot change how a prebuilt binary was compiled.
+
+The current private build selects [native Go FIPS on Red Hat Go 1.26](https://github.com/golang-fips/go/blob/9ebc41617bd7c346e15c7a2238e7619caf736fb5/patches/012-default-fips-snapshot.patch#L142-L186) with strict mode and automatic host detection. [Red Hat Go 1.27](https://github.com/golang-fips/go/blob/dda0e0e2dfc2e6dac07c7111c0bba833704da73f/README.md#L15-L33) also supports the native path. That removes the Go startup dependency on image OpenSSL libraries. Applications may still need their own libraries. The three phases show whether a packaged binary already works on that host and where a private build makes a measurable difference.
+
+<details>
+<summary>Reference for individual commands, previous trials and additional workloads</summary>
+
+The commands below are independent tools. The older two-runtime comparisons use their own working directory and do not automatically switch to a fleet build. For background see [release history](HISTORY.md), [version features](UPGRADE.md), [security backports](PATCHES.md), [build troubleshooting](START-HERE.md), [RPM details](RPM-DISCOVERY.md) and [native rebuild internals](NATIVE-BUILD.md).
 
 ## Prepare once
 
 1. Use the download block above on the target host. Optional flags for `./check fetch` include `--go` for Linux x86_64 Go, `--python` for the test wheels and `--squashfuse` for the helper source. Existing archives are checked and reused.
 2. Keep preloaded tools. Load modules for missing tools only. Copy `site.example.sh` to `site.local.sh` once and edit the module lines and paths for the cluster. Run `source ./site.local.sh` in Bash before manual commands. Batch jobs source this file themselves.
 3. The system reference defaults to `apptainer` on PATH. If necessary, set `SYSTEM_APPTAINER` to the absolute site binary. Keep the same module and path across nodes. Use a fresh private `WORK` per build, defaulting to `work/` under the kit. Keep the kit and `WORK` at the same absolute paths across nodes.
-4. Use an approved Go 1.26.10+ toolchain. Set `export USE_STAGED_GO=1` to select the staged Go. Default `REQUIRE_HOST_FIPS=1` stops if the host flag is missing or off. For a clearly labeled lab only, `REQUIRE_HOST_FIPS=0` leaves the module, provider and binary checks in place. A successful test is evidence for the tested configuration. Formal compliance requires separate review.
+4. Use an approved Go 1.26.10+ toolchain. Set `export USE_STAGED_GO=1` to select the staged Go. Default `REQUIRE_HOST_FIPS=1` stops if the host flag is missing or off. For a clearly labeled lab only, `REQUIRE_HOST_FIPS=0` leaves the module, provider and binary checks in place. A successful test is evidence for the tested configuration.
 5. Start with the site SquashFUSE module if available. If the helper is missing, run `./check squashfuse` on an approved build host before verification. This optional step [builds the helper privately](SITE.md#private-squashfuse-helper). You can also run it after an overlay failure and repeat `./check test` without rebuilding Apptainer.
 
 [Site requirements and troubleshooting](SITE.md) cover RHEL/SUSE prerequisites, CA bundles, filesystem constraints and MPI settings. [Lab results](LAB.md) describe what has already run.
@@ -133,3 +204,5 @@ Look for `Comparison summary` in the output. Each run has its own `$WORK/compari
 - Results apply only to the tested rows. Signing, encryption, GPU libraries, special filesystems and privileged features need appropriate additional cases. Review logs for hostnames, job IDs and site paths before sharing.
 
 For a standalone test without an installed reference, use `./check preflight`, `./check build`, `./check image` and `./check smoke`. Setting `COMPARE_SYSTEM=0` selects the standalone scheduler jobs. This path supplies no side-by-side evidence.
+
+</details>

@@ -23,15 +23,17 @@ native_build() {
     prepare_build_tmp
     verify "$ROOT/dist/$ARCHIVE" "$SOURCE_SHA"
     prepare_go
-    [[ $go_backend == redhat-openssl ]] || die "Expected the original Red Hat Linux Go 1.26 compiler."
-    for file in "$base/install/bin/apptainer" "$base/install/libexec/apptainer/bin/starter"; do
-        old=$(go version -m "$file")
-        [[ ${old%%$'\n'*} == *": $go_release "* ]] || die "Load the compiler used for $file"
-        check_metadata "$file"
-    done
+    [[ $go_backend == redhat-openssl ]] || die "Expected a Red Hat Linux Go 1.26 compiler."
+    if [[ ${1:-} != fresh ]]; then
+        for file in "$base/install/bin/apptainer" "$base/install/libexec/apptainer/bin/starter"; do
+            old=$(go version -m "$file")
+            [[ ${old%%$'\n'*} == *": $go_release "* ]] || die "Load the compiler used for $file"
+            check_metadata "$file"
+        done
+    fi
     printf 'rebuild_fips_backend=redhat-native-auto tag=no_openssl\n'
     printf '#include <linux/capability.h>\n' | gcc -E -x c - >/dev/null
-    if [[ -d $private ]]; then
+    if [[ -d $private && $private != "$WORK/libseccomp" ]]; then
         sha256sum --quiet -c "$private/files.sha256"
         export PKG_CONFIG_PATH="$private/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
         [[ $(pkg-config --variable=prefix libseccomp) == "$private" &&

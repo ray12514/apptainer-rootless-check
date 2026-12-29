@@ -1,5 +1,7 @@
 # Apptainer across a fleet
 
+**Use [README.md](README.md) for the standard three-phase workflow and the combined report.** This page explains prerequisites and the individual build and scheduler tools.
+
 **A regular user can build Apptainer from source on a host with no Apptainer installed.** The same steps let a user try a newer version in a private directory without changing the site copy. The [standalone lab](LAB.md#earlier-standalone-run) exercised this path with no Apptainer on PATH. The host kernel and site policy determine which container operations the account can use.
 
 - **Existing successful login test** — [continue with the current installation](#after-a-passing-login).

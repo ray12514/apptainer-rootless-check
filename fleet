@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# One private record per run. The report command also works on an offline workstation.
+# shellcheck disable=SC1091,SC2034
+set -eo pipefail
+umask 077
+ROOT=$(cd "$(dirname "$0")" && pwd -P)
+export ROOT
+die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
+usage() {
+    echo 'Usage: ./fleet run SITE | collect SITE | report [record.json ...]'
+    echo 'Read README.md. Only run compiles and launches. No scheduler submissions.'
+}
+case ${1:-} in
+    report) shift; exec python3 -I -S "$ROOT/discovery/fleet.py" report "$@" ;;
+    run|collect) [[ $# == 2 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ ]] ||
+        die "Choose a short site alias using letters, digits, underscores or hyphens." ;;
+    help|-h|--help|'') usage; exit ;;
+    *) usage >&2; exit 2 ;;
+esac
+operation=$1
+alias_id=$2
+cd "$ROOT"
+[[ $(uname -s) == Linux && $UID == "$EUID" && $UID != 0 ]] || die "Use an ordinary Linux account."
+if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+set -euo pipefail
+umask 077
+export LC_ALL=C GOTOOLCHAIN=local GOPROXY=off GOWORK=off
+python3 -I -S -c 'import sys; sys.exit(sys.version_info < (3,6))' || die "Use Python 3.6 or newer."
+WORK=${WORK:-$ROOT/work}
+[[ $WORK =~ ^/[a-zA-Z0-9_./+-]+$ ]] || die "Use an absolute WORK path without spaces."
+if [[ $operation == run ]]; then mkdir -p "$WORK"; fi
+WORK=$(cd "$WORK" && pwd -P)
+[[ -O $WORK && $(stat -c %a "$WORK") =~ ^[02]?700$ && $WORK =~ ^/[a-zA-Z0-9_./+-]+$ ]] ||
+    die "Use an owner-only WORK directory."
+export WORK
+session=$(mktemp -d "$WORK/fleet.XXXXXXXX")
+echo "Private evidence $session"
+git rev-parse --verify HEAD > "$session/revision" 2>/dev/null || :
+if [[ $operation == collect ]]; then
+    python3 -I -S discovery/prior.py "$WORK" "$session/prior.json"
+    exec python3 -I -S discovery/fleet.py save "$alias_id" "$session" collect
+fi
+[[ -z ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]] || die "This baseline runs on the login host outside an allocation."
+[[ ${REQUIRE_HOST_FIPS:-1} == 1 ]] || die "Keep REQUIRE_HOST_FIPS=1 for the fleet baseline."
+export REQUIRE_HOST_FIPS=1 BUILD_TMPDIR=${BUILD_TMPDIR:-${WORKDIR:-$session}}
+export SYSTEM_APPTAINER CA_BUNDLE JOBS OVERLAY_MODE USE_STAGED_GO
+[[ ${OVERLAY_MODE:-auto} =~ ^(auto|driver)$ ]] || die "Set OVERLAY_MODE to auto or driver."
+source scripts/release.sh
+source scripts/build.sh
+source discovery/native.sh
+os_id=$(source /etc/os-release; printf '%s' "$ID")
+os_version=$(source /etc/os-release; printf '%s' "$VERSION_ID")
+arch=$(uname -m)
+if [[ -n ${FLEET_RPM_PATH:-}${FLEET_RPM_SHA256:-} ]]; then
+    FLEET_RPM=local
+elif [[ -z ${FLEET_RPM:-} ]]; then
+    case $os_id:${os_version%%.*}:$arch in
+        rhel:9:x86_64|rocky:9:x86_64|almalinux:9:x86_64|ol:9:x86_64) FLEET_RPM=epel9 ;;
+        *) FLEET_RPM=none ;;
+    esac
+fi
+[[ $FLEET_RPM =~ ^(epel9|local|none)$ ]] || die "Use FLEET_RPM=local, epel9 or none."
+export FLEET_RPM FLEET_RPM_PATH FLEET_RPM_SHA256 FLEET_RPM_DIR
+export FLEET_BUILD_WORK=$session/source
+mkdir "$FLEET_BUILD_WORK" "$session"/{system,rpm,build}
+export FLEET_IMAGE_KIND=plain FLEET_IMAGE=$session/proof.sif FLEET_IMAGE_SHA256=''
+if [[ -n ${SIF:-}${SIF_SHA256:-} ]]; then
+    [[ ${SIF:-} == /* && ${SIF_SHA256:-} =~ ^[a-f0-9]{64}$ ]] || die "Set both SIF and its trusted SIF_SHA256."
+    FLEET_IMAGE_KIND=external FLEET_IMAGE=$SIF FLEET_IMAGE_SHA256=$SIF_SHA256
+    verify "$FLEET_IMAGE" "$FLEET_IMAGE_SHA256"
+fi
+unset SIF SIF_SHA256
+export PROOF_OPENSSL=0 PROOF_GCC=0
+# Only the explicit trial replay uses the old OpenSSL fixture.
+printf '%s\n' "$os_id $os_version" "$arch" "$(date -u +%FT%TZ)" "$FLEET_IMAGE_KIND" \
+    "$FLEET_RPM" "${OVERLAY_MODE:-auto}" "$VERSION" > "$session/profile"
+echo "Baseline $os_id $os_version $arch   RPM $FLEET_RPM   SIF $FLEET_IMAGE_KIND"
+WORK=$session ASSESS_COMPILE=0 ./check assess login > "$session/assessment.log" 2>&1 ||
+    echo "Incomplete inventory. See assessment.log."
+WORK=$session ./check packages > "$session/packages.log" 2>&1 || echo "Package cache inconclusive. Direct tests remain independent."
+
+attempt_role() {
+    local role=$1 rc=0
+    echo "Testing $role"
+    WORK=$session bash discovery/lane.sh "$role" "$session" >> "$session/$role/run.log" 2>&1 || rc=$?
+    if [[ $rc != 0 ]]; then echo "See $role/run.log"; fi
+    if [[ -z $FLEET_IMAGE_SHA256 && -f $FLEET_IMAGE.sha256 ]]; then
+        FLEET_IMAGE_SHA256=$(cut -d' ' -f1 "$FLEET_IMAGE.sha256")
+        [[ $FLEET_IMAGE_SHA256 =~ ^[a-f0-9]{64}$ ]] || die "Invalid proof image digest."
+        echo "$role" > "$session/assembled-by"
+    fi
+    if [[ -n $FLEET_IMAGE_SHA256 ]]; then verify "$FLEET_IMAGE" "$FLEET_IMAGE_SHA256" >/dev/null; fi
+}
+build_private() {
+    export WORK=$FLEET_BUILD_WORK
+    local base=$WORK proof_gcc=0 PREFIX=$WORK/install
+    local APP=$PREFIX/bin/apptainer STARTER=$PREFIX/libexec/apptainer/bin/starter
+    local -a extra=()
+    host_policy
+    if [[ ${USE_STAGED_GO:-0} == 1 ]]; then extra+=(--go); fi
+    if ! pkg-config --atleast-version=2.3.1 libseccomp; then extra+=(--seccomp); fi
+    ./check fetch "${extra[@]}"
+    verify "$ROOT/dist/$ARCHIVE" "$SOURCE_SHA"
+    printf '%s\n' "$SOURCE_SHA" > "$session/source-digest"
+    if [[ " ${extra[*]} " == *" --seccomp "* ]]; then ./check seccomp; fi
+    if [[ ${USE_STAGED_GO:-0} == 0 && $(go version 2>/dev/null || :) == "go version go1.26."*" (Red Hat "* ]]; then
+        native_build fresh
+    else
+        ./check build
+    fi
+}
+attempt_role system
+attempt_role rpm
+echo "Building Apptainer $VERSION privately"
+# Wait outside the child so a failed command inside the build always stops it.
+( set -e; build_private ) > "$session/compile.log" 2>&1 &
+if wait "$!"; then
+    echo PASS > "$session/compile"
+    attempt_role build
+else
+    echo BLOCKED > "$session/compile"
+    echo "Source build stopped. See compile.log."
+fi
+# If the first available builder came later, only retry roles that lacked a SIF.
+if [[ -n $FLEET_IMAGE_SHA256 ]]; then
+    for role in system rpm; do
+        if grep -qsFx $'reason\timage-creation' "$session/$role/lane.tsv"; then
+            cp "$session/$role/lane.tsv" "$session/$role/assembly.tsv"
+            attempt_role "$role"
+        fi
+    done
+    printf '%s\n' "$FLEET_IMAGE_SHA256" > "$session/image-digest"
+fi
+exec python3 -I -S discovery/fleet.py save "$alias_id" "$session" run

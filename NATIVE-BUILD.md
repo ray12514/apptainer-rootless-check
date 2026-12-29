@@ -1,5 +1,7 @@
 # Fix the private build's OpenSSL startup error
 
+**For the three-phase report, use [README.md](README.md#continue-an-existing-three-way-comparison).** This page explains the rebuild in detail.
+
 Use this page when the original **Private** column passed the OpenSSL SIF and failed the plain SIF with `the required OpenSSL backend is unavailable`. This replay uses the existing paired login and RPM comparison, the cached Apptainer 1.6.1 source and the same Red Hat Go 1.26 compiler.
 
 ## Rebuild and test both images

@@ -1,5 +1,7 @@
 # Test a prebuilt Apptainer RPM as an ordinary user
 
+**Use [README.md](README.md) to compare all three installations across machines.** This page explains the separate package test and its records.
+
 **Goal for each system** — decide whether the approved distribution package can run the required images under site policy, whether the private source build covers any gaps, and which changes actually require host authority.
 
 ## Resume after a passing login
