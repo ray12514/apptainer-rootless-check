@@ -2,6 +2,29 @@
 
 First run the [ordinary MPI tests](FLEET.md#automated-compute-checks). They establish whether the launcher can connect two processes inside containers. This separate test runs a small molecular dynamics calculation with the same approved application image under each runtime. It uses `RESEARCH_SIF` independently of the login image. Keep the original `PROOF_OPENSSL`, `PROOF_GCC` and `WORK` settings. Leave the primary `SIF` unset if using the EL9 proof.
 
+## Test one unchanged image across systems
+
+**Planned portability demonstration.** Can a user extend a shared base once, then take that same application SIF to a second machine and run at native MPI performance? Keep the current [RPM discovery](RPM-DISCOVERY.md) separate. Leave an active trial's image choices, settings and modules alone.
+
+| Build once | Supply at each site | Verify during the job |
+| --- | --- | --- |
+| A CPU base with a common instruction set, compatible Linux runtime, Python, pip and a pinned MPICH development environment | Approved image storage, scratch and a public CA bundle for HTTPS where required | Record the base digest. Demonstrate installing a pinned Python package into a writable user directory and importing it without modifying the SIF. |
+| One application image derived from the base, with dynamically linked MPI programs, [mpi4py](https://mpi4py.readthedocs.io/en/stable/install.html) and MPI-enabled LAMMPS | Host launcher, matching PMI or PMIx integration, compatible MPI shared libraries and their dependencies, approved read-only binds and device access | Match the **final SIF SHA-256** and application inputs at every site. Keep Python, its native extensions and the LAMMPS executable inside the image. |
+| The same calculation and expected results | Site-supported transport, such as UCX or libfabric with the appropriate provider | Compare the calculation, rank placement and actual loaded MPI with a native job. Check transport logs or counters separately for the fast network. |
+
+**Choose the MPICH version from the target systems.** For each site record the supported [MPICH ABI](https://www.mpich.org/abi/), available MPI functions, compiler runtime, glibc requirements and CPU architecture. Build against the common supported functions and verify the symbols required by *both* mpi4py and LAMMPS. [NERSC documents a concrete failure](https://docs.nersc.gov/development/containers/mpi-gpu/) where a newer mpi4py build needed a function absent from the injected Cray library. Its MPICH 3.4.3 example applies to that environment. A fleet version still needs local evidence.
+
+With a compatible dynamic executable, the site MPI library can replace the image's MPICH at launch. [HPE's CPE instructions](https://cpe.ext.hpe.com/docs/25.09/mpt/mpich/intro_mpi.html#using-mpich-abi-compatibility) describe `cray-mpich-abi`. [Newer HPE software](https://cpe.ext.hpe.com/docs/latest/mpt/mpich/intro_mpi.html) describes selecting the matching library directories. Use the site's supported method. A compatible non-Cray system can use the same image. UCX and libfabric handle communication below MPI. Neither makes Open MPI a drop-in MPICH replacement. For incompatible sites, retain the Python base where possible and qualify a separate MPI variant.
+
+**What counts as evidence**
+
+1. Use the site-compiled MPI test as a native baseline. It binds a program compiled locally, so it cannot establish that one application binary moved between systems.
+2. With the unchanged application SIF, require two ranks on one node and then one rank on each of two nodes. For Python, check a collective with a known answer, actual host count and `MPI.Get_library_version()` on every rank. Confirm the loaded libraries for each application so a fallback to bundled MPI is visible.
+3. Run the [LAMMPS calculation](#submit-the-calculation) with the in-image `LAMMPS_BIN`. Leave `LAMMPS_HOST_BIN` unset. Compare energies across sites as well as across Apptainer runtimes. Record one result per site, runtime and placement, including the site MPI version and evidence of the transport used.
+4. Report portability, interconnect selection, performance and site security review separately. Repeat native and container measurements under comparable placement and load before making a performance claim.
+
+The existing research test checks the application SIF, rank placement and LAMMPS result for a site. The existing Python test exercises a separate fixture. The shared-image Python collective, cross-site comparison and fabric confirmation remain planned work.
+
 ## Pick the site profile
 
 Start with a working native job and its existing modules or preloaded environment. An application manager with a [writable managed prefix](SITE.md#who-can-provide-a-missing-dependency) can install Python, LAMMPS, [Open MPI](https://docs.open-mpi.org/en/v5.0.x/installing-open-mpi/quickstart.html#building-from-source) and [libfabric with compatible userspace providers](https://github.com/ofiwg/libfabric/blob/main/README.md#configure-options) without host root. Use the MPI and transport combination supported for the target workload. A site using a vendor stack can keep it in place.
