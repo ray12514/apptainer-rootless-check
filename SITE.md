@@ -13,6 +13,14 @@ The [upstream source installation guide](https://github.com/apptainer/apptainer/
 
 The [namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html) distinguishes ordinary non-setuid execution from full fakeroot with subordinate UID/GID maps. This demo uses no `--fakeroot`, subordinate ID allocation or setuid Apptainer helper. The administrator still controls kernel policy, filesystems, security profiles and permitted workloads. The kit makes no claims about privileged networking, GPU access, encrypted images, arbitrary package-manager builds, or all possible containers.
 
+## Private libseccomp
+
+The [Apptainer build requirements](https://github.com/apptainer/apptainer/blob/v1.6.1/INSTALL.md) list `libseccomp-devel` for RHEL and SLE. The development files include `seccomp.h`, the link library and `libseccomp.pc`. A runtime library alone is insufficient. The kit checks the flags from `pkg-config`, compiles a C program and runs it. For a nonstandard site prefix, make the directory containing `libseccomp.pc` available through `PKG_CONFIG_PATH` and load the corresponding runtime libraries.
+
+If site development files are unavailable, follow [Fix a missing seccomp.h](START-HERE.md#fix-a-missing-seccomph) before building Apptainer. The optional `./check fetch --seccomp` command downloads [libseccomp 2.6.2](https://github.com/seccomp/libseccomp/releases/tag/v2.6.2) and, only if `gperf` is absent, [GNU gperf 3.3](https://mirrors.kernel.org/gnu/gperf/gperf-3.3.tar.gz). Fetch on the build host so tool detection matches. The kit verifies both archives against [pinned SHA-256 values](scripts/release.sh). Use the site's C and C++ development tools, make, pkg-config and Linux headers.
+
+`./check seccomp` builds a position-independent static library under `$WORK/libseccomp`. The verification and build steps check its file hashes, select its metadata and pass its library directory to Apptainer's configuration check. These settings apply only inside those commands. The site installation and global library search paths stay unchanged. A private copy needs its own update review. To return to site libraries, use a fresh `WORK`. Keep the host FIPS gate enabled throughout.
+
 ## FIPS evidence and the Go toolchain
 
 The [RHEL 8.10 startup report](https://github.com/apptainer/apptainer/issues/2893) concerned Apptainer 1.4.0 and a Go/OpenSSL interaction. The historic workaround is too old for [this release's go.mod](https://github.com/apptainer/apptainer/blob/v1.6.1/go.mod). The [upstream RPM recipe](https://github.com/apptainer/apptainer/blob/v1.6.1/dist/rpm/apptainer.spec.in) also uses `strictfipsruntime` when it recognizes Red Hat Go. The kit follows that conditional and stops if the toolchain rejects it.

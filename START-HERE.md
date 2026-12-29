@@ -21,7 +21,7 @@ Already cloned this repo? In the existing checkout, use `git pull --ff-only && .
 
 ## 2 Load your site environment
 
-Load the site's Apptainer, C compiler, SquashFS tools and SquashFUSE modules as usual. Module names vary by site. See [site prerequisites](SITE.md#platform-requirements) for the required headers and libraries. The next block creates your local settings file if needed and shows the system Apptainer path.
+Keep the site's preloaded environment. Load modules only for missing tools. See [site prerequisites](SITE.md#platform-requirements) for the required headers and libraries. The next block creates your local settings file if needed and shows the system Apptainer path.
 
 ```bash
 if [[ ! -e site.local.sh ]]; then cp site.example.sh site.local.sh; fi
@@ -58,6 +58,8 @@ Run this step where the site allows compilation. Leave `SIF` unset to create a s
 ```bash
 ./check verify
 ```
+
+**If verification fails on `seccomp.h` or `libseccomp.pc`**, see [Fix a missing seccomp.h](#fix-a-missing-seccomph). You can keep your existing checkout, Go compiler and work directory.
 
 After `PASS verify`, build Apptainer under your own account.
 
@@ -96,6 +98,21 @@ Save [site workload comparisons](README.md#use-the-containers-you-actually-run) 
 ## Without a system installation
 
 Use `./check preflight` in place of `./check verify` and continue with `./check build` and `./check image`. Use `./check smoke` in place of `./check login`. A side-by-side comparison needs a reference installation.
+
+## Fix a missing seccomp.h
+
+The installed Apptainer can run without the C development headers needed for a new build. If the site provides `libseccomp-devel` or an equivalent module, load it and retry `./check verify`.
+
+If those files are unavailable and your site permits user builds, run this from your existing `apptainer-rootless-check` directory on the build host.
+
+```bash
+git pull --ff-only &&
+./check fetch --seccomp &&
+./check seccomp &&
+./check verify
+```
+
+Look for `PASS seccomp` and `PASS verify`. Resume [step 5](#5-verify-and-build) at `./check build`. No edits to `site.local.sh` are needed. The kit builds [private libseccomp](SITE.md#private-libseccomp) inside `WORK` and keeps seccomp support enabled. If `gperf` is missing, it also builds that tool using a C++ compiler.
 
 ## Other ways to get the kit
 

@@ -17,6 +17,22 @@ for f in check scripts/*.sh jobs/* tests/*.sh site.example.sh; do bash -n "$f"; 
 ./check help >/dev/null
 expect_failure ./check invalid
 expect_failure ./check fetch --bad
+# The seccomp fallback needs gperf only when no system tool is available.
+(
+    fetch() { echo "${1##*/}"; }
+    PATH=$WORK stage --seccomp > "$WORK/without-gperf"
+    ln -s /bin/sh "$WORK/gperf"
+    PATH=$WORK stage --seccomp > "$WORK/with-gperf"
+)
+printf '%s\n' "$ARCHIVE" "$SECCOMP_ARCHIVE" > "$WORK/expected"
+cmp "$WORK/expected" "$WORK/with-gperf"
+printf '%s\n' "$GPERF_ARCHIVE" >> "$WORK/expected"
+cmp "$WORK/expected" "$WORK/without-gperf"
+(
+    pkg-config() { return 1; }
+    if (probe_seccomp) > "$WORK/diagnostic" 2>&1; then die "Missing libseccomp accepted"; fi
+    grep -Fq './check fetch --seccomp' "$WORK/diagnostic"
+)
 printf 'abc' > "$WORK/data"
 verify "$WORK/data" ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 if (verify "$WORK/data" invalid) >/dev/null 2>&1; then die "Bad digest accepted"; fi

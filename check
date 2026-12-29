@@ -9,7 +9,8 @@ source "$ROOT/scripts/release.sh"
 case ${1:-help} in
     help|-h|--help)
         cat <<'HELP'
-./check fetch [--go] [--python] [--squashfuse]   Stage verified inputs
+./check fetch [--go] [--python] [--squashfuse] [--seccomp]   Stage verified inputs
+./check seccomp        Build private libseccomp headers and a static library
 ./check squashfuse     Build a private SquashFUSE helper if needed
 ./check verify         Verify host, build prerequisites and reference Apptainer
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
@@ -30,7 +31,7 @@ HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
     login) [[ $# == 1 ]] || die "Usage: ./check login" ;;
-    squashfuse|verify|test|host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
+    seccomp|squashfuse|verify|test|host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
 esac
 
@@ -79,6 +80,7 @@ main() {
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
     host_policy
     case $1 in
+        seccomp) build_seccomp ;;
         squashfuse) build_squashfuse ;;
         host) runtime_checks ;;
         preflight|verify)

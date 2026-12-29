@@ -10,6 +10,8 @@ cd apptainer-rootless-check &&
 
 When you see `Verified`, **[continue at step 2](START-HERE.md#2-load-your-site-environment)** to check your host and build as a regular user. Stop after image creation or run `./check login` to compare both installations on the same host with the same SIF. Save compute testing for later.
 
+If `./check verify` stops at `seccomp.h: No such file or directory`, [build the missing libseccomp development files without sudo](START-HERE.md#fix-a-missing-seccomph).
+
 **Why this can work.** The compiler only needs write access to the user's own directories. At execution time Linux user namespaces let Apptainer assemble a private mount view without granting host root privileges. SquashFUSE can expose the filesystem in the SIF. The program still runs under the user's host UID. The site controls whether namespaces, FUSE, user binds and execution from shared storage are allowed. See the [upstream namespace guide](https://apptainer.org/docs/admin/main/user_namespace.html).
 
 ## Prepare once

@@ -52,7 +52,8 @@ source "$ROOT/scripts/release.sh"
 case ${1:-help} in
     help|-h|--help)
         cat <<'HELP'
-./check fetch [--go] [--python] [--squashfuse]   Stage verified inputs
+./check fetch [--go] [--python] [--squashfuse] [--seccomp]   Stage verified inputs
+./check seccomp        Build private libseccomp headers and a static library
 ./check squashfuse     Build a private SquashFUSE helper if needed
 ./check verify         Verify host, build prerequisites and reference Apptainer
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
@@ -73,7 +74,7 @@ HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
     login) [[ $# == 1 ]] || die "Usage: ./check login" ;;
-    squashfuse|verify|test|host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
+    seccomp|squashfuse|verify|test|host|preflight|build|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
 esac
 
@@ -122,6 +123,7 @@ main() {
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
     host_policy
     case $1 in
+        seccomp) build_seccomp ;;
         squashfuse) build_squashfuse ;;
         host) runtime_checks ;;
         preflight|verify)
@@ -237,6 +239,11 @@ GO_SHA=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
 
 SQUASH_ARCHIVE=squashfuse-0.6.5.tar.gz
 SQUASH_SHA=d7c324bd320c4e36de72b2b9db1d5c04c7c04ec57b03c29c7a4870e1ec58a018
+SECCOMP_VERSION=2.6.2
+SECCOMP_ARCHIVE=libseccomp-$SECCOMP_VERSION.tar.gz
+SECCOMP_SHA=6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42
+GPERF_ARCHIVE=gperf-3.3.tar.gz
+GPERF_SHA=fd87e0aba7e43ae054837afd6cd4db03a3f2693deb3619085e6ed9d8d9604ad8
 PIP_WHEEL=pip-26.3.1-py3-none-any.whl
 PIP_SHA=5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb
 PIP_URL=https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/$PIP_WHEEL
@@ -270,12 +277,17 @@ fetch() {
 stage() {
     local flag
     for flag in "$@"; do
-        [[ $flag == --go || $flag == --python || $flag == --squashfuse ]] || die "Usage: ./check fetch [--go] [--python] [--squashfuse]"
+        [[ $flag == --go || $flag == --python || $flag == --squashfuse || $flag == --seccomp ]] || die "Usage: ./check fetch [--go] [--python] [--squashfuse] [--seccomp]"
     done
     fetch "https://github.com/apptainer/apptainer/releases/download/v$VERSION/$ARCHIVE" "$SOURCE_SHA"
     for flag in "$@"; do
         case $flag in
             --go) fetch "https://dl.google.com/go/$GO_ARCHIVE" "$GO_SHA" ;;
+            --seccomp)
+                fetch "https://github.com/seccomp/libseccomp/releases/download/v$SECCOMP_VERSION/$SECCOMP_ARCHIVE" "$SECCOMP_SHA"
+                if ! command -v gperf >/dev/null; then
+                    fetch "https://mirrors.kernel.org/gnu/gperf/$GPERF_ARCHIVE" "$GPERF_SHA"
+                fi ;;
             --squashfuse) fetch "https://github.com/vasi/squashfuse/archive/0.6.5/$SQUASH_ARCHIVE" "$SQUASH_SHA" ;;
             --python)
                 fetch "$PIP_URL" "$PIP_SHA"
@@ -358,6 +370,67 @@ check_metadata() {
     grep -Eq 'DefaultGODEBUG=([^,]*,)*fips140=on(,|$)' <<<"$out" || die "No compiled FIPS-on default in $1"
 }
 
+# Apptainer's Go bindings use pkg-config. Its mconfig also needs -L flags
+# for the separate C link check. Scope both to this invocation of check.
+probe_seccomp() {
+    local private=$WORK/libseccomp libdirs sc_version
+    local -a cflags libs
+    if [[ -e $private ]]; then
+        sha256sum -c "$private/files.sha256" || die "Private libseccomp files failed verification."
+        export PKG_CONFIG_PATH="$private/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    fi
+    if ! pkg-config --print-errors --atleast-version=2.3.1 libseccomp; then
+        die "Missing libseccomp development files (seccomp.h, libseccomp.pc and library). Load libseccomp-devel or run ./check fetch --seccomp && ./check seccomp, then retry."
+    fi
+    sc_version=$(pkg-config --modversion libseccomp)
+    echo "libseccomp $sc_version from $(pkg-config --variable=pcfiledir libseccomp)"
+    if [[ -e $private ]]; then
+        [[ $(pkg-config --variable=prefix libseccomp) == "$private" && $sc_version == "$SECCOMP_VERSION" ]] ||
+            die "pkg-config did not select the verified private libseccomp."
+    fi
+    libdirs=$(pkg-config --libs-only-L libseccomp)
+    if [[ -n $libdirs ]]; then export LDFLAGS="$libdirs ${LDFLAGS:-}"; fi
+    read -r -a cflags <<< "$(pkg-config --cflags libseccomp)"
+    read -r -a libs <<< "$(pkg-config --libs libseccomp)"
+    printf '#include <seccomp.h>\nint main(void){return seccomp_syscall_resolve_name("read") < 0;}\n' |
+        gcc "${cflags[@]}" -x c - "${libs[@]}" -o "$WORK/cc-check" ||
+        die "Cannot compile or link libseccomp. Check the module or run ./check fetch --seccomp && ./check seccomp."
+    "$WORK/cc-check" || die "Could not run the libseccomp check. Verify the library path and executable storage."
+}
+
+build_seccomp() {
+    local tree dest=$WORK/libseccomp jobs=${JOBS:-2}
+    [[ $jobs =~ ^[1-9][0-9]*$ ]] || die "JOBS must be a positive integer."
+    if [[ -e $dest ]]; then probe_seccomp; return; fi
+    verify "$ROOT/dist/$SECCOMP_ARCHIVE" "$SECCOMP_SHA"
+    tree=$(mktemp -d "$WORK/seccomp-source.XXXXXXXX")
+    if ! command -v gperf >/dev/null; then
+        [[ -f $ROOT/dist/$GPERF_ARCHIVE ]] || die "Run ./check fetch --seccomp on this host or load gperf."
+        verify "$ROOT/dist/$GPERF_ARCHIVE" "$GPERF_SHA"
+        tar -xzf "$ROOT/dist/$GPERF_ARCHIVE" -C "$tree"
+        (
+            cd "$tree/gperf-3.3" || exit
+            ./configure --prefix="$tree/tools"
+            make -C lib -j"$jobs"
+            make -C src -j"$jobs"
+        )
+        export PATH=$tree/gperf-3.3/src:$PATH
+    fi
+    gperf --version
+    tar -xzf "$ROOT/dist/$SECCOMP_ARCHIVE" -C "$tree"
+    (
+        cd "$tree/libseccomp-$SECCOMP_VERSION" || exit
+        ./configure --prefix="$dest" --libdir="$dest/lib" --disable-shared --enable-static --with-pic
+        make -C src -j"$jobs"
+        make -C include DESTDIR="$tree/stage" install
+        make -C src DESTDIR="$tree/stage" install
+        make DESTDIR="$tree/stage" install-pkgconfDATA
+    )
+    mv -T "$tree/stage$dest" "$dest"
+    sha256sum "$dest"/include/seccomp*.h "$dest/lib/libseccomp.a" "$dest/lib/pkgconfig/libseccomp.pc" > "$dest/files.sha256"
+    probe_seccomp
+}
+
 build_checks() {
     local cmd probe=$1
     for cmd in make gcc pkg-config tar gzip sha256sum awk sed grep; do
@@ -365,9 +438,9 @@ build_checks() {
     done
     verify "$ROOT/dist/$ARCHIVE" "$SOURCE_SHA"
     prepare_go
-    printf '#include <linux/capability.h>\n#include <seccomp.h>\nint main(void){return seccomp_syscall_resolve_name("read") < 0;}\n' |
-        gcc -x c - -lseccomp -o "$WORK/cc-check"
-    "$WORK/cc-check"
+    printf '#include <linux/capability.h>\n' | gcc -E -x c - >/dev/null ||
+        die "Missing Linux development headers (linux/capability.h)."
+    probe_seccomp
     go build -trimpath -buildmode=pie -o "$probe" "$ROOT/src/fips.go"
     "$probe"
     check_metadata "$probe"
@@ -1332,11 +1405,11 @@ fi
 END_FILE
 sha256sum -c <<'END_HASHES'
 4aab248eb6f748a93d1ee83a140f82559ab8025bd9b43cf3d391cbcd205670bc  .gitignore
-c0141d0e4ab734e0be9a4ed67dee83dabdda92bdf11935baa065859bf59b70a3  check
+34b95cb5c702b429c016e0e622edda22ac037dc164ebdea04aa3c2285fe6d43e  check
 ef2e15986c3b3a41685ac48fd42e89d472bca5c5d3edfbf01bc6e17d0176b16d  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
-68b843561a067975a4c5f7cd74d573964d8ea562aaca0c20c6d7b2e1af512989  scripts/release.sh
-5dd51d1e8900315105387aa97b2c84e75d7881603531e5bdb897f2111d915078  scripts/build.sh
+1f9a418219564fd958167ab64e3eb65d93f8c75cb6db814a49714aa8d137355b  scripts/release.sh
+dfe41f49fe1c1d9338027019b2b89ec6b61770722d4ee683d250dd51296bfdbe  scripts/build.sh
 97fba7c51224f7e56d79b0e336eab3d392698175ed2dea97f0ab92514e95cf54  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
 ac56cfcbf961bf59d0629d2be89a1c4b3045bf181da2c389d53effc1e7fb9c9d  scripts/mpi.sh

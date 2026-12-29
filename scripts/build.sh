@@ -71,6 +71,67 @@ check_metadata() {
     grep -Eq 'DefaultGODEBUG=([^,]*,)*fips140=on(,|$)' <<<"$out" || die "No compiled FIPS-on default in $1"
 }
 
+# Apptainer's Go bindings use pkg-config. Its mconfig also needs -L flags
+# for the separate C link check. Scope both to this invocation of check.
+probe_seccomp() {
+    local private=$WORK/libseccomp libdirs sc_version
+    local -a cflags libs
+    if [[ -e $private ]]; then
+        sha256sum -c "$private/files.sha256" || die "Private libseccomp files failed verification."
+        export PKG_CONFIG_PATH="$private/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    fi
+    if ! pkg-config --print-errors --atleast-version=2.3.1 libseccomp; then
+        die "Missing libseccomp development files (seccomp.h, libseccomp.pc and library). Load libseccomp-devel or run ./check fetch --seccomp && ./check seccomp, then retry."
+    fi
+    sc_version=$(pkg-config --modversion libseccomp)
+    echo "libseccomp $sc_version from $(pkg-config --variable=pcfiledir libseccomp)"
+    if [[ -e $private ]]; then
+        [[ $(pkg-config --variable=prefix libseccomp) == "$private" && $sc_version == "$SECCOMP_VERSION" ]] ||
+            die "pkg-config did not select the verified private libseccomp."
+    fi
+    libdirs=$(pkg-config --libs-only-L libseccomp)
+    if [[ -n $libdirs ]]; then export LDFLAGS="$libdirs ${LDFLAGS:-}"; fi
+    read -r -a cflags <<< "$(pkg-config --cflags libseccomp)"
+    read -r -a libs <<< "$(pkg-config --libs libseccomp)"
+    printf '#include <seccomp.h>\nint main(void){return seccomp_syscall_resolve_name("read") < 0;}\n' |
+        gcc "${cflags[@]}" -x c - "${libs[@]}" -o "$WORK/cc-check" ||
+        die "Cannot compile or link libseccomp. Check the module or run ./check fetch --seccomp && ./check seccomp."
+    "$WORK/cc-check" || die "Could not run the libseccomp check. Verify the library path and executable storage."
+}
+
+build_seccomp() {
+    local tree dest=$WORK/libseccomp jobs=${JOBS:-2}
+    [[ $jobs =~ ^[1-9][0-9]*$ ]] || die "JOBS must be a positive integer."
+    if [[ -e $dest ]]; then probe_seccomp; return; fi
+    verify "$ROOT/dist/$SECCOMP_ARCHIVE" "$SECCOMP_SHA"
+    tree=$(mktemp -d "$WORK/seccomp-source.XXXXXXXX")
+    if ! command -v gperf >/dev/null; then
+        [[ -f $ROOT/dist/$GPERF_ARCHIVE ]] || die "Run ./check fetch --seccomp on this host or load gperf."
+        verify "$ROOT/dist/$GPERF_ARCHIVE" "$GPERF_SHA"
+        tar -xzf "$ROOT/dist/$GPERF_ARCHIVE" -C "$tree"
+        (
+            cd "$tree/gperf-3.3" || exit
+            ./configure --prefix="$tree/tools"
+            make -C lib -j"$jobs"
+            make -C src -j"$jobs"
+        )
+        export PATH=$tree/gperf-3.3/src:$PATH
+    fi
+    gperf --version
+    tar -xzf "$ROOT/dist/$SECCOMP_ARCHIVE" -C "$tree"
+    (
+        cd "$tree/libseccomp-$SECCOMP_VERSION" || exit
+        ./configure --prefix="$dest" --libdir="$dest/lib" --disable-shared --enable-static --with-pic
+        make -C src -j"$jobs"
+        make -C include DESTDIR="$tree/stage" install
+        make -C src DESTDIR="$tree/stage" install
+        make DESTDIR="$tree/stage" install-pkgconfDATA
+    )
+    mv -T "$tree/stage$dest" "$dest"
+    sha256sum "$dest"/include/seccomp*.h "$dest/lib/libseccomp.a" "$dest/lib/pkgconfig/libseccomp.pc" > "$dest/files.sha256"
+    probe_seccomp
+}
+
 build_checks() {
     local cmd probe=$1
     for cmd in make gcc pkg-config tar gzip sha256sum awk sed grep; do
@@ -78,9 +139,9 @@ build_checks() {
     done
     verify "$ROOT/dist/$ARCHIVE" "$SOURCE_SHA"
     prepare_go
-    printf '#include <linux/capability.h>\n#include <seccomp.h>\nint main(void){return seccomp_syscall_resolve_name("read") < 0;}\n' |
-        gcc -x c - -lseccomp -o "$WORK/cc-check"
-    "$WORK/cc-check"
+    printf '#include <linux/capability.h>\n' | gcc -E -x c - >/dev/null ||
+        die "Missing Linux development headers (linux/capability.h)."
+    probe_seccomp
     go build -trimpath -buildmode=pie -o "$probe" "$ROOT/src/fips.go"
     "$probe"
     check_metadata "$probe"
