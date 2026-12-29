@@ -34,10 +34,11 @@ Before evaluating the package as a runtime, [check the actual CLI and starter bu
 
 Use a fresh checkout from [START-HERE.md](START-HERE.md#1-download-the-kit-and-apptainer) or the existing shared kit. The installed RPM test itself needs neither Go nor an existing private build. It checks the RPM owner and file verification, CLI and starter, version and reported install mode. It then runs a namespace and writable-bind workload. Where no SIF exists and the default fixture is selected, it builds a small local SIF with the package being tested. Existing proof images are reused with their recorded digests.
 
+Use the same [installed CLI selection](RPM-FIPS.md#inspect-the-installed-package) for both checks. The kit checks `RPM_APPTAINER` first, then `SYSTEM_APPTAINER`, then `PATH`. Compare the `package_cli=installed` path and digest with the metadata log.
+
 ```bash
-source ./site.local.sh &&
-export WORKDIR &&
-RPM_APPTAINER=/usr/bin/apptainer ./check rpm-test
+source ./site.local.sh && export WORKDIR &&
+./check rpm-test
 ```
 
 Review any RPM verification differences, including deliberate site configuration changes. A failure means review is required. If the tiny image lacks libraries required by a vendor build, repeat with the same approved SIF as the reference test. For a nested overlay failure, an approved diagnostic can use `RPM_OVERLAY_MODE=driver` with `fuse-overlayfs`. This creates an isolated configuration for that run. Record both the default and the override results. It leaves the installed configuration untouched.
@@ -95,7 +96,12 @@ zypper info apptainer-site
 zypper install apptainer-site
 ```
 
-**Back to an ordinary user.** Select the exact new binary and repeat on login and compute with the same SIF.
+**Back to an ordinary user.** Select the exact new binary for both checks. A candidate at a different path from the verified reference is logged as `separate-evaluation`. Inspect the metadata where Go is available, then repeat the execution test on login and compute with the same SIF.
+
+```bash
+source ./site.local.sh &&
+RPM_APPTAINER=/opt/apptainer-site/1.6.1/bin/apptainer ./check rpm-fips installed
+```
 
 ```bash
 source ./site.local.sh &&

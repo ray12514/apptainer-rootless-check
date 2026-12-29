@@ -32,6 +32,42 @@ rpm_plan() (
     echo "Local RPM test passed. Publisher trust, site approval and actual workload tests remain separate."
 )
 
+# Set the caller's installed_cli for both metadata inspection and execution.
+# A separate RPM can be selected explicitly without replacing the site pin.
+select_installed_rpm_cli() {
+    local path choice hash record pinned_path pin=absent
+    if [[ -n ${RPM_APPTAINER:-} ]]; then
+        path=$RPM_APPTAINER
+        choice=RPM_APPTAINER
+    elif [[ -n ${SYSTEM_APPTAINER:-} ]]; then
+        path=$SYSTEM_APPTAINER
+        choice=SYSTEM_APPTAINER
+    else
+        path=$(type -P apptainer || :)
+        choice=PATH
+    fi
+    [[ $path == /* && -f $path && -r $path ]] ||
+        die "No readable installed CLI selected by $choice. Set RPM_APPTAINER to its absolute path."
+    installed_cli=$(readlink -f "$path") || die "Cannot resolve $path."
+    hash=$(digest "$installed_cli") || die "Cannot hash $installed_cli."
+    if [[ -e $WORK/system.sha256 || -L $WORK/system.sha256 ]]; then
+        [[ -f $WORK/system.sha256 ]] || die "Invalid system.sha256. Review the reference from ./check verify."
+        record=$(cat "$WORK/system.sha256") || die "Cannot read system.sha256."
+        [[ $record =~ ^[a-f0-9]{64}"  "/ && $record != *$'\n'* ]] ||
+            die "Invalid system.sha256. Review the reference from ./check verify."
+        pinned_path=${record#*"  "}
+        if [[ $record == "$hash  $installed_cli" ]]; then
+            pin=matched
+        elif [[ $choice == RPM_APPTAINER && $pinned_path != "$installed_cli" ]]; then
+            pin=separate-evaluation
+        else
+            pin=mismatch
+        fi
+    fi
+    printf 'package_cli=installed path=%s selected_by=%s reference_pin=%s sha256=%s\n' "$installed_cli" "$choice" "$pin" "$hash"
+    [[ $pin != mismatch ]] || die "The system Apptainer path or digest changed. Restore the verified module or start a fresh WORK."
+}
+
 # Inspect the actual binaries without invoking them. The reader's own Go
 # release and defaults say nothing about the toolchain used by a packager.
 rpm_fips_file() {
@@ -61,15 +97,13 @@ rpm_fips_file() {
 }
 
 rpm_fips() (
-    local package=${1:-} expected=${2:-} pair_id='' dir rows path file role hash target=''
+    local package=${1:-} expected=${2:-} pair_id='' dir rows path file role hash installed_cli=''
     local -a query
     echo "Static inspection only. No RPM code is executed. Runtime mode and approval are untested."
     command -v rpm >/dev/null || die "Select an RPM inspection host."
     if [[ $package == installed ]]; then
-        target=${RPM_APPTAINER:-$(type -P apptainer || :)}
-        [[ $target == /* && -f $target ]] || die "Set RPM_APPTAINER to an installed executable."
-        target=$(readlink -f "$target")
-        package=$(rpm -qf --qf '%{NAME}' "$target") || die "The selected executable is not RPM-owned."
+        select_installed_rpm_cli
+        package=$(rpm -qf --qf '%{NAME}' "$installed_cli") || die "The selected executable is not RPM-owned."
         [[ $package == apptainer || $package == apptainer-site ]] || die "Review the executable's RPM owner."
         query=(-q "$package")
         rpm -q --qf 'installed_package=%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' "$package"
@@ -93,8 +127,8 @@ rpm_fips() (
         hash=$(awk -F'|' -v path="$path" '$1==path {print $2}' <<<"$rows")
         [[ $hash =~ ^[0-9a-f]{64}$ ]] || die "Missing $role file digest."
         file=$dir/$role
-        if [[ -n ${target:-} ]]; then
-            [[ $role != cli || $target == "$path" ]] || die "Selected executable does not match the RPM path."
+        if [[ -n $installed_cli ]]; then
+            [[ $role != cli || $installed_cli == "$path" ]] || die "Selected executable does not match the RPM path."
             cat "$path" > "$file"
         else
             rpm2cpio "$package" | cpio --quiet -i --to-stdout ".$path" > "$file"
@@ -102,7 +136,7 @@ rpm_fips() (
         [[ $(digest "$file") == "$hash" ]] || die "$role content differs from RPM metadata."
         rpm_fips_file "$file" "$role"
     done
-    if [[ -z ${target:-} ]]; then verify "$package" "$expected"; fi
+    if [[ -z $installed_cli ]]; then verify "$package" "$expected"; fi
     echo "rpm_metadata=MATCHED runtime=UNTESTED approval=UNTESTED"
 )
 

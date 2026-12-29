@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 source scripts/release.sh
 source scripts/packages.sh
 source scripts/rpm.sh
+source scripts/installed.sh
 die() { printf 'ERROR %s\n' "$*" >&2; exit 1; }
 temp=$(mktemp -d)
 temp=$(cd "$temp" && pwd -P)
@@ -95,6 +96,48 @@ if PATH=$bin package_inventory --bogus > "$temp/bad" 2>&1; then die "Bad option 
 echo 'PASS native RPM inventory, repository visibility and candidate selection'
 
 WORK=$temp
+# Stop both installed commands at the RPM ownership query. No fixture CLI
+# should run and a changed reference must fail before the query.
+(
+    PATH=$bin:$PATH
+    export IMAGE=$temp/test.sif IMAGE_MANIFEST=$temp/test.sha256
+    cp "$bin/apptainer" "$temp/site"
+    cp "$bin/apptainer" "$temp/other"
+    ln -s "$temp/site" "$temp/reference"
+    rpm() {
+        [[ $1 == -qf ]] || die "Unexpected RPM operation"
+        printf 'queried %s\n' "$4" >&2
+        return 1
+    }
+    assert_selection() {
+        local expected=$1 choice=$2 pin=$3 mode
+        for mode in metadata runtime; do
+            if (
+                if [[ $mode == metadata ]]; then rpm_fips installed; else installed_test; fi
+            ) > "$temp/selection" 2>&1; then die "Unexpected $mode success"; fi
+            grep -Fq "package_cli=installed path=$expected selected_by=$choice reference_pin=$pin sha256=$(digest "$expected")" "$temp/selection"
+            if [[ $pin == mismatch ]]; then
+                if grep -q '^queried ' "$temp/selection"; then die "Changed reference reached RPM"; fi
+            else
+                grep -Fxq "queried $expected" "$temp/selection"
+            fi
+        done
+    }
+    assert_selection "$bin/apptainer" PATH absent
+    SYSTEM_APPTAINER=$temp/reference
+    assert_selection "$temp/site" SYSTEM_APPTAINER absent
+    printf '%s  %s\n' "$(digest "$temp/site")" "$temp/site" > "$WORK/system.sha256"
+    assert_selection "$temp/site" SYSTEM_APPTAINER matched
+    SYSTEM_APPTAINER='' assert_selection "$bin/apptainer" PATH mismatch
+    SYSTEM_APPTAINER=$temp/other assert_selection "$temp/other" SYSTEM_APPTAINER mismatch
+    RPM_APPTAINER=$temp/other assert_selection "$temp/other" RPM_APPTAINER separate-evaluation
+    RPM_APPTAINER=$temp/reference assert_selection "$temp/site" RPM_APPTAINER matched
+    echo changed >> "$temp/site"
+    assert_selection "$temp/site" SYSTEM_APPTAINER mismatch
+    RPM_APPTAINER=$temp/reference assert_selection "$temp/site" RPM_APPTAINER mismatch
+)
+echo 'PASS installed RPM selection, reference pin and explicit candidate'
+
 top=$WORK/rpm.abcdefgh
 fixture_rpm=$top/RPMS/x86_64/apptainer-site-fixture.rpm
 mkdir -p "${fixture_rpm%/*}"

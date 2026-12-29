@@ -69,6 +69,8 @@ Use `./check preflight` for a combined build and runtime check on a host intende
 
 ## After a passing login
 
+**Slurm shortcut.** Follow [FINISH.md](FINISH.md) to run a separate trial with pinned inputs, one-node and two-node jobs and a private evidence folder. The steps below remain available for PBS and for individual checks.
+
 Keep the current installation and image. On EL9 preserve the settings used for the successful run, including `PROOF_OPENSSL=1` and `PROOF_GCC=1` if selected. For SUSE start a fresh evaluation with the approved local toolchain and leave the EL9-specific image options unset. With no jobs pending, run the following from the existing clone.
 
 ```bash
@@ -128,6 +130,12 @@ PBS Pro or OpenPBS
 ```
 
 After completion run `./check status`. Inspect `test` or the standalone `smoke` result. A failed `build-sif` or `rebuild-sif` row can coexist with successful execution. Preserve both logs and check [temporary storage](SITE.md#temporary-storage).
+
+**Prepare the MPI program.** Use the selected MPI module on a compatible host that permits compilation. Do this before submitting jobs and after changing wrappers or MPI source. The standalone jobs require the prebuilt program.
+
+```bash
+source ./site.local.sh && export WORKDIR && ./check mpi-build
+```
 
 **Then run MPI on one and two nodes.** The first job requests two ranks on one node. The dependent job requests one rank per node and runs only after successful completion. Replace `both` with `one` or `two` for a single submission. Use `./submit --dry-run slurm both` or `./submit --dry-run pbs both` to preview.
 

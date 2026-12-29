@@ -1,5 +1,7 @@
 # Can a regular user run the site's Apptainer workloads?
 
+**Already built Apptainer and passed the login test?** [FINISH.md → Resume on the login node](FINISH.md#1-resume-on-the-login-node) reuses the working installation, runs the Slurm comparisons and collects a private evidence folder. For PBS use [the PBS job sequence](FLEET.md#automated-compute-checks).
+
 **First visit to a system? Open [SURVEY.md → Copy this block](SURVEY.md#copy-this-block).** Copy the one Bash block and paste it on the login node. It records what is installed, what the application team can supply and which host changes need site authority. Repeat unchanged in a compute allocation. No prior checkout or setup needed.
 
 **Deciding whether to upgrade?** See [UPGRADE.md — 1.3.6 through 1.6.1](UPGRADE.md) for capabilities and actual test results, and [PATCHES.md — security coverage and backports](PATCHES.md) for package-specific checks.

@@ -1,5 +1,7 @@
 # Build Apptainer directly on your HPC host
 
+**Returning after the cow greeting and a passing login test?** [Continue with FINISH.md](FINISH.md#1-resume-on-the-login-node) for Slurm using the existing proof image.
+
 **Just checking this system?** Use [SURVEY.md → Copy this block](SURVEY.md#copy-this-block) before downloading anything. See [UPGRADE.md](UPGRADE.md) to compare older installations and [PATCHES.md](PATCHES.md) for the evidence needed to confirm security fixes.
 
 **No existing Apptainer is required.** Use [First install on a fresh host](FLEET.md#first-install-on-a-fresh-host) to test the independent path. The steps below compare a new private installation against a site installation. Already passed login? [Check current results and automate compute jobs](FLEET.md#after-a-passing-login).

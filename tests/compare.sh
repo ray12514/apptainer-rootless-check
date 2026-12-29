@@ -78,6 +78,49 @@ if (APP=fake_builder help_status=2 build_sif "${inputs[@]}") 2>/dev/null; then d
 if (APP=fake_builder build_help='' build_sif "${inputs[@]}") 2>/dev/null; then die "Empty build help accepted"; fi
 [[ ! -s $comparison/build.args ]]
 
+# Simulate a missing compiler partway through preparing the shared input.
+# A partial directory must never reach either builder. Repacking the existing
+# SIF and later probes must still run, with the failure counted exactly once.
+test_build_input() {
+    local mode=$1 WORK=$comparison
+    local IMAGE=$WORK/$mode/input.sif comparison=$WORK/$mode
+    local summary=$comparison/summary.md failed=0 total=0
+    mkdir "$comparison"
+    touch "$IMAGE"
+    populate_rootfs() {
+        touch "$1/partial"
+        if [[ $mode == missing ]]; then
+            echo "Missing compiler" >&2
+            false
+        fi
+        touch "$1/complete"
+    }
+    # Called indirectly by pair.
+    # shellcheck disable=SC2329
+    exercise_feature() {
+        printf '%s %s\n' "$runtime_role" "$1" >> "$comparison/calls"
+        if [[ $1 == build ]]; then [[ -f $2/complete ]]
+        else [[ $1 == repack && $2 == "$IMAGE" ]]; fi
+    }
+    compare_builds
+    pair later true
+    [[ $total == 3 ]]
+    grep -Fq '| rebuild-sif | PASS | PASS | MATCH |' "$summary"
+    grep -Fq '| later | PASS | PASS | MATCH |' "$summary"
+    if [[ $mode == missing ]]; then
+        [[ $failed == 1 && -e $WORK/build-input.$mode/partial && ! -e $WORK/build-input.$mode/complete ]]
+        grep -Fq 'Missing compiler' "$comparison/build-input.log"
+        grep -Fq '| build-sif | BLOCKED | BLOCKED | FAIL' "$summary"
+        printf 'system repack\nuser repack\n' | cmp - "$comparison/calls"
+    else
+        [[ $failed == 0 ]]
+        grep -Fq '| build-sif | PASS | PASS | MATCH |' "$summary"
+        printf 'system build\nuser build\nsystem repack\nuser repack\n' | cmp - "$comparison/calls"
+    fi
+}
+(test_build_input missing)
+(test_build_input ready)
+
 # Only inspect the workload script during verification. Its execution
 # belongs inside the two runtimes during the comparison.
 source scripts/release.sh

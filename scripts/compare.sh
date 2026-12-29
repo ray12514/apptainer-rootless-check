@@ -192,6 +192,29 @@ exercise_feature() {
 list_image() { "$APP" sif list "$IMAGE"; }
 inspect_image() { "$APP" inspect "$IMAGE"; }
 
+compare_builds() {
+    # Keep host files outside the report directory. The comparison name is
+    # unique and mkdir refuses to reuse an existing tree.
+    local sandbox=$WORK/build-input.${comparison##*/}
+    # An if around populate_rootfs would disable errexit inside it. Wait for
+    # a separate shell so neither builder can receive a partial directory.
+    (
+        set -e
+        mkdir "$sandbox"
+        populate_rootfs "$sandbox"
+    ) > "$comparison/build-input.log" 2>&1 &
+    if wait "$!"; then
+        pair build-sif exercise_feature build "$sandbox"
+    else
+        failed=$((failed+1))
+        total=$((total+1))
+        echo "Failed to prepare the shared build input. See $comparison/build-input.log" >&2
+        tail -8 "$comparison/build-input.log" >&2 || :
+        echo '| build-sif | BLOCKED | BLOCKED | FAIL preparing input. See build-input.log |' | tee -a "$summary"
+    fi
+    pair rebuild-sif exercise_feature repack "$IMAGE"
+}
+
 site_cases() {
     local label sha path script mode extra dir count=0 labels=" "
     [[ -r $SITE_CASES && -f $SITE_CASES ]] || die "Cannot read SITE_CASES."
@@ -278,11 +301,7 @@ compare_runtimes() {
     pair clean-environment exercise_feature environment
     pair temporary-overlay exercise_feature tmpfs
     if [[ -z ${SIF:-} && $nodes == 0 ]]; then
-        local sandbox
-        sandbox=$(mktemp -d "$WORK/build-input.XXXXXXXX")
-        (populate_rootfs "$sandbox")
-        pair build-sif exercise_feature build "$sandbox"
-        pair rebuild-sif exercise_feature repack "$IMAGE"
+        compare_builds
     fi
     if [[ -n ${SITE_CASES:-} ]]; then site_cases; fi
     if [[ ${RUN_PYTHON:-0} == 1 ]]; then
@@ -325,5 +344,5 @@ compare_runtimes() {
     if ((nodes)) && [[ ${AP_MPI_TIMING:-0} == 1 && $native_result != PASS ]]; then
         die "The requested native MPI baseline failed. Review $comparison/mpi-$nodes.native.log."
     fi
-    ((failed == 0)) || die "$failed paired checks failed. Review the two logs for each failing row."
+    ((failed == 0)) || die "$failed paired checks failed. Review $summary and the related logs."
 }

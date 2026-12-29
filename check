@@ -123,6 +123,7 @@ source "$ROOT/scripts/research.sh"
 runtime_role=user
 
 if [[ $1 == status ]]; then
+    export PYTHON_IMAGE PYTHON_MANIFEST
     selected=
     if [[ -f $IMAGE || -e $IMAGE_MANIFEST || -n ${SIF:-} ]]; then
         selected=$(image_checksum)
@@ -131,9 +132,20 @@ if [[ $1 == status ]]; then
     exec python3 -I -S "$ROOT/src/status.py" "$WORK" "$IMAGE" "$selected" "${COMPARE_SYSTEM:-1}"
 fi
 
+manifest_id() {
+    if [[ -f $1 ]]; then digest "$1"; else printf 'none'; fi
+}
+
 main() {
     printf 'stage=%s host=%s uid=%s utc=%s\n' "$stage_name" "$(uname -n)" "$UID" "$(date -u +%FT%TZ)"
     printf 'slurm_job=%s pbs_job=%s\n' "${SLURM_JOB_ID:-none}" "${PBS_JOBID:-none}"
+    printf 'evidence_v=1 compare_system=%s installation_sha256=%s reference_sha256=%s mpi_sha256=%s\n' \
+        "${COMPARE_SYSTEM:-1}" "$(manifest_id "$WORK/installation.sha256")" \
+        "$(manifest_id "$WORK/system.sha256")" "$(manifest_id "$WORK/mpi.sha256")"
+    if [[ -n ${SLURM_JOB_ID:-} ]]; then
+        printf 'slurm_partition=%s slurm_account=%s slurm_nodes=%s\n' "${SLURM_JOB_PARTITION:-unknown}" \
+            "${SLURM_JOB_ACCOUNT:-unknown}" "${SLURM_JOB_NUM_NODES:-unknown}"
+    fi
     uname -srmo
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
@@ -153,7 +165,7 @@ main() {
         return
     fi
     case $stage_name in
-        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|linkage|login|smoke|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature)
+        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|test-1|test-2|hello|linkage|login|smoke|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature)
             prepare_build_tmp ;;
     esac
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi

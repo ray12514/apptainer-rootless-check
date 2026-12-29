@@ -3,11 +3,11 @@
 installed_test() {
     # runtime_helpers and container_test consume the caller's role.
     # shellcheck disable=SC2034
-    local APP=${RPM_APPTAINER:-} runtime_role=system package lib pkgfile digest_before
+    local APP installed_cli runtime_role=system package lib pkgfile digest_before
     local IMAGE=$IMAGE IMAGE_MANIFEST=$IMAGE_MANIFEST dir
-    if [[ -z $APP ]]; then APP=$(type -P apptainer || :); fi
-    [[ $APP == /* && -x $APP ]] || die "Set RPM_APPTAINER to the installed CLI's absolute path."
-    APP=$(readlink -f "$APP")
+    select_installed_rpm_cli
+    APP=$installed_cli
+    [[ -x $APP ]] || die "The installed CLI is not executable here."
     package=$(rpm -qf --qf '%{NAME}' "$APP") || die "No owning RPM for $APP."
     printf 'installed_package=%s cli=%s\n' "$(rpm -q "$package")" "$APP"
     rpm -q --qf 'vendor=%{VENDOR} arch=%{ARCH} source=%{SOURCERPM}\n' "$package"

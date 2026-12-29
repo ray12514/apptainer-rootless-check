@@ -4,12 +4,16 @@
 
 ## Inspect the installed package
 
-In the shared checkout, load the private site settings from [START-HERE.md](START-HERE.md#2-load-your-site-environment). The installed check needs Linux, RPM, a recent Go metadata reader and a private writable `WORK`. It can run without access to repositories, a compiler build, FUSE or permission to start a container. It reads the RPM-owned Apptainer on PATH. Set `RPM_APPTAINER` to select a different installed package.
+In the shared checkout, load the private site settings from [START-HERE.md](START-HERE.md#2-load-your-site-environment). The installed check needs Linux, RPM, a recent Go metadata reader and a private writable `WORK`. It can run without access to repositories, a compiler build, FUSE or permission to start a container.
 
 ```bash
 source ./site.local.sh && export WORKDIR &&
 ./check rpm-fips installed
 ```
+
+Both this command and `./check rpm-test` use the first configured choice in this order — `RPM_APPTAINER`, `SYSTEM_APPTAINER`, then `apptainer` on `PATH`. A bad configured path stops the check. Compare the `package_cli=installed` lines in both logs. Look for the same resolved path and SHA-256 before combining evidence. Also compare the package release and starter digest.
+
+When `./check verify` has recorded a site CLI, `reference_pin=matched` confirms the path and digest. A mismatch stops the check. Restore the verified reference or start a new `WORK` after an upgrade. To evaluate an additional installed RPM at a different path, set `RPM_APPTAINER` explicitly for both commands. The log marks that choice `separate-evaluation` and preserves the original reference. With no recorded reference, `reference_pin=absent` permits an independent RPM check.
 
 For a module with no owning RPM, use `./check assess login` to collect the compiler string if available. Ask for the module build log and original source. Keep working installations in place.
 

@@ -169,6 +169,7 @@ source "$ROOT/scripts/research.sh"
 runtime_role=user
 
 if [[ $1 == status ]]; then
+    export PYTHON_IMAGE PYTHON_MANIFEST
     selected=
     if [[ -f $IMAGE || -e $IMAGE_MANIFEST || -n ${SIF:-} ]]; then
         selected=$(image_checksum)
@@ -177,9 +178,20 @@ if [[ $1 == status ]]; then
     exec python3 -I -S "$ROOT/src/status.py" "$WORK" "$IMAGE" "$selected" "${COMPARE_SYSTEM:-1}"
 fi
 
+manifest_id() {
+    if [[ -f $1 ]]; then digest "$1"; else printf 'none'; fi
+}
+
 main() {
     printf 'stage=%s host=%s uid=%s utc=%s\n' "$stage_name" "$(uname -n)" "$UID" "$(date -u +%FT%TZ)"
     printf 'slurm_job=%s pbs_job=%s\n' "${SLURM_JOB_ID:-none}" "${PBS_JOBID:-none}"
+    printf 'evidence_v=1 compare_system=%s installation_sha256=%s reference_sha256=%s mpi_sha256=%s\n' \
+        "${COMPARE_SYSTEM:-1}" "$(manifest_id "$WORK/installation.sha256")" \
+        "$(manifest_id "$WORK/system.sha256")" "$(manifest_id "$WORK/mpi.sha256")"
+    if [[ -n ${SLURM_JOB_ID:-} ]]; then
+        printf 'slurm_partition=%s slurm_account=%s slurm_nodes=%s\n' "${SLURM_JOB_PARTITION:-unknown}" \
+            "${SLURM_JOB_ACCOUNT:-unknown}" "${SLURM_JOB_NUM_NODES:-unknown}"
+    fi
     uname -srmo
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
@@ -199,7 +211,7 @@ main() {
         return
     fi
     case $stage_name in
-        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|linkage|login|smoke|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature)
+        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|test-1|test-2|hello|linkage|login|smoke|rpm|rpm-test|can-build|matrix|stage-images|python-build|feature)
             prepare_build_tmp ;;
     esac
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
@@ -354,6 +366,315 @@ else
 fi
 if ((dry)); then echo "Preview only. 12345 is a sample ID."
 else echo "Submission is not a test result. Check the scheduler and run ./check status after completion."; fi
+END_FILE
+cat > 'finish' <<'END_FILE'
+#!/usr/bin/env bash
+# Continue a site trial using the existing private installation and proof image.
+set -eo pipefail
+umask 077
+cd "$(dirname "$0")"
+root=$(pwd -P)
+die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
+usage() {
+    echo "Usage: ./finish login | stage | preview | submit [Slurm flags] | results | https | rpm"
+    echo "See FINISH.md. Only submit schedules jobs. Existing proof images and builds are reused."
+}
+action=${1:-help}
+case $action in
+    help|--help|-h) usage; exit ;;
+    submit|preview) ;;
+    login|results|stage|rpm|https) [[ $# == 1 ]] || die "Unexpected arguments" ;;
+    worker) [[ $# == 3 && $2 =~ ^(one|two|extras)$ && ${SLURM_JOB_ID:-} =~ ^[0-9]+$ ]] || die "Expected Slurm worker." ;;
+    *) usage >&2; exit 2 ;;
+esac
+shift
+[[ $(uname -s) == Linux && $UID == "$EUID" && $UID != 0 ]] || die "Use your ordinary Linux account."
+if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+set -euo pipefail
+umask 077
+export WORKDIR
+WORK=${WORK:-$root/work}
+[[ $WORK == /* && -d $WORK && -O $WORK ]] || die "No existing private WORK here. See FINISH.md."
+WORK=$(cd "$WORK" && pwd -P)
+[[ $WORK =~ ^/[a-zA-Z0-9_./+-]+$ && $(stat -c %a "$WORK") =~ ^[02]?700$ ]] || die "Use the private WORK from the passing run."
+export WORK
+export COMPARE_SYSTEM=${COMPARE_SYSTEM:-1} REQUIRE_HOST_FIPS=${REQUIRE_HOST_FIPS:-1}
+# Restore only an unambiguous built-in fixture. An explicit site selection
+# always wins. No log content is evaluated as shell input.
+restore_choice() {
+    local previous=$1 openssl gcc
+    [[ -z ${SIF:-} ]] || return 0
+    case $previous in
+        proof-openssl-gcc) openssl=1; gcc=1 ;;
+        proof-openssl) openssl=1; gcc=0 ;;
+        *) return 0 ;;
+    esac
+    if [[ ${PROOF_OPENSSL:-$openssl} == "$openssl" && ${PROOF_GCC:-$gcc} == "$gcc" ]]; then
+        export PROOF_OPENSSL=$openssl PROOF_GCC=$gcc
+    fi
+}
+previous_login() {
+    local log sha name os i
+    local -a logs=("$WORK"/logs/*-login-*)
+    os=$(grep -E '^(ID|VERSION_ID)=' /etc/os-release || :)
+    [[ -n $os ]] || return 0
+    for ((i=${#logs[@]}-1; i>=0; i--)); do
+        log=${logs[i]}
+        [[ -f $log && ! -L $log ]] || continue
+        [[ $(tail -1 "$log") == "PASS login" ]] || continue
+        [[ $(grep -E '^(ID|VERSION_ID)=' "$log" || :) == "$os" ]] || return 0
+        sha=$(sed -n 's/^selected_sif_sha256=//p' "$log" | head -n 1)
+        [[ $sha =~ ^[a-f0-9]{64}$ ]] || return 0
+        for name in proof-openssl-gcc proof-openssl; do
+            if [[ -r $WORK/$name.sha256 && $(<"$WORK/$name.sha256") == "$sha  $WORK/$name.sif" ]]; then
+                restore_choice "$name"
+                return 0
+            fi
+        done
+        return 0
+    done
+    return 0
+}
+if [[ -z ${MPICC:-} && -n ${CRAY_MPICH_DIR:-}${CRAYPE_VERSION:-}${PE_ENV:-} ]] && type -P cc >/dev/null; then
+    export MPICC=cc
+fi
+export MPICC=${MPICC:-mpicc}
+# Keep separate application failures out of the two-rank dependency.
+export AP_MPI_TIMING=1 RUN_PYTHON=0
+pointer=$WORK/finish.current
+
+profile() {
+    printf 'WORK=%s\nCOMPARE_SYSTEM=%s\nREQUIRE_HOST_FIPS=%s\nPROOF_OPENSSL=%s\nPROOF_GCC=%s\n' \
+        "$WORK" "$COMPARE_SYSTEM" "$REQUIRE_HOST_FIPS" "$PROOF_OPENSSL" "$PROOF_GCC"
+    printf 'SIF=%s\nSIF_SHA256=%s\nMPICC=%s\nRESEARCH_SHA256=%s\n' \
+        "${SIF:-}" "${SIF_SHA256:-}" "$MPICC" "${RESEARCH_SHA256:-}"
+}
+setup_hashes() {
+    local -a files=(check finish scripts/*.sh src/*.py src/*.go src/mpi.c src/lj.in scripts/apptainer-site.spec jobs/finish.slurm)
+    if [[ -f site.local.sh ]]; then files+=(site.local.sh); fi
+    sha256sum "${files[@]}"
+}
+matches() {
+    profile | cmp -s - "$trial/profile.txt" &&
+        setup_hashes | cmp -s - "$trial/setup.sha256" &&
+        sha256sum --quiet -c "$trial/checksums.sha256"
+}
+begin() {
+    phase=$1
+    dir=$trial/$phase
+    mkdir "$dir" || die "$phase already recorded. Keep the existing evidence. See FINISH.md to repeat."
+    {
+        printf 'phase=%s host=%s uid=%s utc=%s\n' "$phase" "$(hostname)" "$UID" "$(date -u +%FT%TZ)"
+        grep -E '^(PRETTY_NAME|ID|VERSION_ID)=' /etc/os-release || :
+        uname -rm
+        printf 'slurm_job=%s partition=%s account=%s nodes=%s\n' "${SLURM_JOB_ID:-none}" \
+            "${SLURM_JOB_PARTITION:-unknown}" "${SLURM_JOB_ACCOUNT:-unknown}" "${SLURM_JOB_NUM_NODES:-unknown}"
+        printf 'MPI wrapper=%s location=%s\n' "$MPICC" "$(type -P "$MPICC" || echo absent)"
+        printf 'Loaded modules=%s\n' "${LOADEDMODULES:-unrecorded}"
+    } | tee "$dir/host.txt"
+    : > "$dir/result.tsv"
+    failed=0
+}
+record() {
+    printf '%s\t%s\n' "$1" "$2" | tee -a "$dir/result.tsv"
+}
+# Each probe runs as a separate process with its own error handling. Do not
+# short-circuit unrelated comparisons or treat a completed scan as a pass.
+step() {
+    local label=$1 state=PASS
+    shift
+    rc=0
+    echo "Checking $label"
+    ./check "$@" > "$dir/$label.log" 2>&1 || rc=$?
+    if ((rc)); then
+        state=FAIL
+        failed=1
+        case $label in packages|installed-metadata|candidate-metadata) state=REVIEW ;; esac
+    else
+        case $label in
+            assess-*) state=ASSESSED ;;
+            packages) state=INVENTORIED ;;
+            *-metadata) state=METADATA ;;
+            rpm-plan) state=DRY-RUN ;;
+        esac
+    fi
+    record "$label" "$state"
+    if ((rc)); then tail -n 5 "$dir/$label.log"; echo "See $dir/$label.log"
+    else grep -E '^(selected_sif_sha256=|expected_version=|System .* and user build|latest_visible_rpm=|assessment=(source-build|direct-runtime|rpm-build) |\| [a-zA-Z0-9_-]+ \| )' "$dir/$label.log" || :; fi
+}
+
+if [[ $action == login ]]; then
+    [[ $REQUIRE_HOST_FIPS == 1 ]] || die "This site trial requires REQUIRE_HOST_FIPS=1."
+    [[ -s $WORK/installation.sha256 ]] || die "Missing recorded installation. Locate the original WORK before continuing."
+    if [[ $COMPARE_SYSTEM == 1 ]]; then previous_login; fi
+    export PROOF_OPENSSL=${PROOF_OPENSSL:-0} PROOF_GCC=${PROOF_GCC:-0}
+    echo "Using PROOF_OPENSSL=$PROOF_OPENSSL PROOF_GCC=$PROOF_GCC. Site file unchanged."
+    trial=$(mktemp -d "$WORK/finish.XXXXXXXX")
+    profile > "$trial/profile.txt"
+    setup_hashes > "$trial/setup.sha256"
+    printf '%s\n' "$trial" > "$trial/current"
+    mv -T "$trial/current" "$pointer"
+    begin login
+    step storage storage
+    if ((rc != 0)) || ! grep -q '^selected_sif_sha256=' "$dir/storage.log"; then
+        die "No verified SIF selected. Check WORK and the saved proof options. See FINISH.md."
+    fi
+    step assess-login assess login
+    step version version
+    ((rc == 0)) || die "Review the existing installation before continuing."
+    step host host
+    if [[ $PROOF_OPENSSL == 1 ]]; then step linkage linkage; fi
+    step hello hello
+    step packages packages
+    if [[ $COMPARE_SYSTEM == 1 ]]; then
+        step installed-metadata rpm-fips installed
+        step login login
+    else
+        step smoke smoke
+    fi
+    ((rc == 0)) || die "The login workload failed. Use ./finish results to keep the evidence."
+    # The successful login/smoke stage checked the actual CLI and SIF digests.
+    # Pin the very same image and manifests across subsequent allocations.
+    suffix=''
+    if [[ $PROOF_OPENSSL == 1 ]]; then suffix=-openssl; fi
+    if [[ $PROOF_GCC == 1 ]]; then suffix=-openssl-gcc; fi
+    image=${SIF:-$WORK/proof$suffix.sif}
+    sha=$(sed -n 's/^selected_sif_sha256=//p' "$dir/storage.log" | head -n 1)
+    [[ $sha =~ ^[a-f0-9]{64}$ ]] || die "Missing selected image checksum."
+    {
+        printf '%s  %s\n' "$sha" "$image"
+        sha256sum "$WORK/installation.sha256"
+        cat "$WORK/installation.sha256"
+        if [[ $COMPARE_SYSTEM == 1 ]]; then
+            sha256sum "$WORK/system.sha256"
+            cat "$WORK/system.sha256"
+        fi
+        if [[ -z ${SIF:-} ]]; then sha256sum "$WORK/proof$suffix.sha256"; fi
+    } > "$trial/checksums.sha256"
+    matches || die "Inputs changed during login."
+    touch "$trial/ready"
+    echo "Login workload passed. Review other rows separately. Trial $trial"
+    echo "Next use ./finish stage for the optional downloads or ./finish submit for compute."
+    exit 0
+fi
+
+if [[ $action == worker ]]; then trial=$2
+else
+    [[ -f $pointer && ! -L $pointer ]] || die "No active trial in this WORK. Start with ./finish login."
+    trial=$(cat "$pointer")
+fi
+[[ ${trial%/*} == "$WORK" && ${trial##*/} =~ ^finish\.[a-zA-Z0-9]{8}$ && -d $trial && -O $trial && ! -L $trial ]] ||
+    die "Trial path and private WORK do not match."
+echo "Trial $trial"
+if grep -qx 'PROOF_OPENSSL=1' "$trial/profile.txt"; then
+    if grep -qx 'PROOF_GCC=1' "$trial/profile.txt"; then restore_choice proof-openssl-gcc
+    else restore_choice proof-openssl; fi
+fi
+export PROOF_OPENSSL=${PROOF_OPENSSL:-0} PROOF_GCC=${PROOF_GCC:-0}
+if [[ $action == results ]]; then
+    exec bash scripts/results.sh "$trial"
+fi
+[[ -f $trial/ready ]] || die "A passing login is required for this continuation. See ./finish results."
+matches || die "Profile, installation, scripts or SIF changed. Restore the original inputs or start another ./finish login."
+
+case $action in
+    stage)
+        [[ ! -e $trial/submitting ]] || die "Stage inputs before submission."
+        begin stage
+        step wheels fetch --python
+        step bases stage-images
+        echo "Review staged inputs. Missing inputs will be reported without suppressing MPI."
+        exit "$failed" ;;
+    https)
+        begin https
+        step python-online python-online
+        exit "$failed" ;;
+    rpm)
+        begin rpm
+        step rpm rpm
+        if ((rc == 0)); then
+            top=$(sed -n 's/^rpm_workspace=//p' "$dir/rpm.log" | head -n 1)
+            [[ ${top%/*} == "$WORK" && ${top##*/} =~ ^rpm\.[[:alnum:]]+$ ]] || die "Unrecognized RPM workspace."
+            read -r digest package < <(awk '$2 ~ /\/RPMS\/.*\.rpm$/ {print $1,$2}' "$top/packages.sha256")
+            step candidate-metadata rpm-fips "$package" "$digest"
+            step rpm-plan rpm-plan "$package" "$digest"
+        fi
+        exit "$failed" ;;
+    worker)
+        begin "$1"
+        step storage storage
+        ((rc == 0)) || die "Compute storage or SIF failed verification."
+        case $phase in
+            extras)
+                step assess-build assess build
+                step fips fips
+                if [[ $COMPARE_SYSTEM == 1 ]]; then step local test; else step local smoke; fi
+                step tar-data feature
+                if [[ -s $trial/stage/result.tsv ]] && grep -Fxq $'wheels\tPASS' "$trial/stage/result.tsv"; then
+                    if [[ -z ${SIF:-} ]]; then step python-build python-build
+                    else step python python; fi
+                else record python-build UNSTAGED; fi
+                if [[ -s $trial/stage/result.tsv ]] && grep -Fxq $'bases\tPASS' "$trial/stage/result.tsv"; then
+                    step matrix matrix
+                else record matrix UNSTAGED; fi
+                if [[ $COMPARE_SYSTEM == 1 ]] && grep -q '^installed_package=' "$trial/login/installed-metadata.log"; then
+                    step installed-test rpm-test
+                else record installed-test UNTESTED; fi ;;
+            one|two)
+                nodes=1
+                if [[ $phase == two ]]; then nodes=2; fi
+                step assess-compute assess compute
+                if [[ $nodes == 1 ]]; then
+                    if [[ -s $WORK/mpi.sha256 ]]; then
+                        sha256sum -c "$WORK/mpi.sha256" || die "Review existing MPI binary."
+                        record mpi-build REUSED
+                    else
+                        step mpi-build mpi-build
+                        ((rc == 0)) || die "Check the site wrapper or prebuild the MPI proof."
+                    fi
+                    sha256sum "$WORK/mpi.sha256" > "$dir/mpi-pin.log"
+                    cat "$WORK/mpi.sha256" >> "$dir/mpi-pin.log"
+                fi
+                sha256sum -c "$trial/one/mpi-pin.log" || die "MPI binary changed between jobs."
+                if [[ $COMPARE_SYSTEM == 1 ]]; then step "test-$nodes" test "$nodes"
+                else step "mpi-$nodes" mpi "$nodes"; fi
+                if [[ -n ${RESEARCH_SIF:-} && -n ${RESEARCH_SHA256:-} ]]; then
+                    step "research-$nodes" research "$nodes"
+                else record "research-$nodes" UNCONFIGURED; fi ;;
+        esac
+        matches || die "An input changed during the job."
+        echo "$failed" > "$dir/completed"
+        exit "$failed" ;;
+esac
+
+# Slurm assigns the account and partition unless the caller supplies site flags.
+if [[ $action == submit ]]; then
+    mkdir "$trial/submitting" || die "Submission already attempted. Check ./finish results before submitting any more jobs."
+fi
+submit_job() {
+    local role=$1 nodes=$2 minutes=$3 dependency=$4 reply id
+    shift 4
+    local -a args=("$@" --job-name="ap-$role" --nodes="$nodes" --ntasks=2
+        --ntasks-per-node="$((2/nodes))" --cpus-per-task=1 --time="00:$minutes:00"
+        --export=ALL --chdir="$root" --output="$trial/slurm-$role-%j.log")
+    if [[ -n $dependency ]]; then args+=(--dependency="afterok:$dependency" --kill-on-invalid-dep=yes); fi
+    args+=(jobs/finish.slurm "$role" "$trial")
+    if [[ $action == preview ]]; then
+        sbatch --test-only "${args[@]}"
+        return
+    fi
+    reply=$(sbatch --parsable "${args[@]}") || die "Slurm rejected $role. Keep any existing IDs and review ./finish results."
+    id=${reply%%;*}
+    [[ $id =~ ^[0-9]+$ ]] || die "Unexpected response. Check squeue before retrying."
+    printf '%s\t%s\n' "$role" "$id" | tee -a "$trial/jobs.tsv"
+    if [[ $role == one ]]; then parent=$id; fi
+}
+parent=''
+submit_job one 1 20 '' "$@"
+submit_job two 2 20 "$parent" "$@"
+submit_job extras 1 45 '' "$@"
+if [[ $action == preview ]]; then echo "Slurm checked each resource request separately. No jobs submitted."
+else echo "Two nodes depend on a successful one-node job. Extras are independent. Use ./finish results."; fi
 END_FILE
 cat > 'survey.sh' <<'END_FILE'
 #!/usr/bin/env bash
@@ -706,6 +1027,269 @@ cat > 'site-cases.example' <<'END_FILE'
 # analysis|<sha256>|/shared/images/analysis.sif|/shared/tests/analysis.sh
 # gpu|<sha256>|/shared/images/accelerated.sif|/shared/tests/check-devices.sh|nv
 # solver|<sha256>|/shared/images/solver.sif
+END_FILE
+cat > 'jobs/finish.slurm' <<'END_FILE'
+#!/usr/bin/env bash
+# ./finish submit supplies resources and the private output path.
+set -eo pipefail
+cd "${SLURM_SUBMIT_DIR:?Submit from the shared kit directory}"
+exec ./finish worker "$@"
+END_FILE
+cat > 'scripts/results.sh' <<'END_FILE'
+#!/usr/bin/env bash
+# Read the receipts for one Slurm trial. ./check status is workspace history.
+set -euo pipefail
+umask 077
+trial=$1
+jobs=$trial/jobs.tsv
+ids=''
+if [[ -s $jobs ]]; then
+    ids=$(awk -F '\t' '$2~/^[0-9]+$/ {print $2}' "$jobs" | paste -sd, -)
+fi
+if [[ -n $ids ]]; then
+    if ! squeue --noheader --jobs="$ids" --format='%i %T %P %a %R' > "$trial/queue.txt" 2>/dev/null; then
+        echo "Queue information unavailable or jobs have left the queue." > "$trial/queue.txt"
+    fi
+    if ! sacct -X -n -P -j "$ids" -o JobIDRaw,State,ExitCode,Partition,Account,AllocNodes,Elapsed,NodeList \
+            > "$trial/accounting.txt" 2>/dev/null || [[ ! -s $trial/accounting.txt ]]; then
+        echo "Accounting unavailable. Verify final scheduler states on site." > "$trial/accounting.txt"
+    fi
+fi
+./check status > "$trial/status.txt" 2>&1 || echo "Workspace status unavailable. See $trial/status.txt."
+./check report > "$trial/history.txt" 2>&1 || echo "No complete workspace history."
+
+results() {
+    local phase job dir key state
+    echo "# Current site trial"
+    echo
+    echo "Generated $(date -u +%FT%TZ). Only receipts for this trial appear below."
+    echo "The workspace history and brief may include earlier jobs. Review each recorded host, job and digest."
+    echo
+    if [[ -s $trial/checksums.sha256 ]]; then
+        head -n 1 "$trial/checksums.sha256" | sed 's/^/Primary SIF  /'
+        if ! sha256sum --status -c "$trial/checksums.sha256"; then echo "REVIEW. Saved inputs changed or became unavailable."; fi
+    else echo "Login qualification incomplete. No input set pinned."; fi
+    if [[ -n $ids ]]; then
+        echo
+        echo "## Slurm"
+        echo
+        echo "    Job ID, state, exit, partition, account, nodes, elapsed, host list"
+        sed 's/^/    /' "$trial/accounting.txt"
+        sed 's/^/    /' "$trial/queue.txt"
+    fi
+    for phase in login stage one two extras https rpm; do
+        dir=$trial/$phase
+        job=''
+        echo
+        echo "## $phase"
+        echo
+        case $phase in
+            one|two|extras)
+                if [[ -s $jobs ]]; then job=$(awk -F '\t' -v p="$phase" '$1==p {print $2}' "$jobs"); fi
+                if [[ ! $job =~ ^[0-9]+$ ]]; then echo "NOT SUBMITTED"; continue; fi
+                scheduler=$(awk -F'|' -v id="$job" '$1==id {print $2; exit}' "$trial/accounting.txt")
+                if [[ $scheduler =~ ^[A-Z_]+$ ]]; then echo "Slurm $scheduler"; fi
+                if [[ ! -f $dir/host.txt ]]; then
+                    echo "Job $job has no receipt yet. Check for a pending, cancelled or failed job."
+                    continue
+                fi
+                if ! grep -Fq "slurm_job=$job " "$dir/host.txt"; then
+                    echo "JOB MISMATCH for $job. Disregard these receipts."
+                    continue
+                fi
+                if [[ ! -f $dir/completed ]]; then echo "INCOMPLETE job $job. Inspect the Slurm log."
+                elif [[ $(cat "$dir/completed") != 0 ]]; then echo "Job $job recorded failures. See individual results."; fi ;;
+        esac
+        if [[ ! -f $dir/result.tsv ]]; then echo "UNTESTED"; continue; fi
+        sed 's/^/    /' "$dir/host.txt"
+        echo
+        while IFS=$'\t' read -r key state; do
+            [[ $key =~ ^[a-z0-9-]+$ ]] || continue
+            printf '    %-20s %s\n' "$key" "$state"
+            if [[ -f $dir/$key.log ]]; then
+                grep -E '^(\| [[:alnum:]_-]+ \| |System .* and user build |assessment=(source-build|direct-runtime|sif-assembly|rpm-build) |action=|go_fips_enabled=|fips_backend=|inside_image_fips_probe=|[[:space:]]*MPI_(RESULT|TIMING)=|RESEARCH_RESULT=|Advertised commands|Helper names|expected_version=|host_fips=|ERROR |FATAL:)' \
+                    "$dir/$key.log" | sort -u | sed 's/^/        /' || :
+            fi
+        done < "$dir/result.tsv"
+    done
+    echo
+    echo "ASSESSED rows are inventories. Review findings even when a probe returns zero."
+    echo "Metadata, provider probes and successful launches do not certify FIPS compliance."
+    echo "Confirm actual fabric traffic separately. A missing result is never a pass."
+}
+results > "$trial/results.md"
+cat "$trial/results.md"
+python3 -I -S src/snapshot.py "$WORK" "$trial"
+echo "Keep this evidence private. Read trial/results.md in the snapshot first."
+echo
+echo "Short results (paired rows show system/user)"
+awk '
+    /^## / { section=$2; if (section != "Slurm") printf "\n%s  ",section; next }
+    /^NOT SUBMITTED$/ { printf "NOT_SUBMITTED " }
+    /^Job [0-9]+ has no receipt/ { printf "NO_RECEIPT " }
+    /^Slurm [A-Z_]+$/ { printf "job=%s ",$2 }
+    /^(UNTESTED|INCOMPLETE|JOB MISMATCH)/ { printf "%s ",$1 }
+    /^    [a-z0-9-]+ +[A-Z-]+$/ { printf "%s=%s ",$1,$2 }
+    /^        \| (userns-rw-bind|mpi-[12]|tar-data|build-sif|rebuild-sif|python-install|python-build) \| (PASS|FAIL|BLOCKED|UNTESTED) \| (PASS|FAIL|BLOCKED) \|/ {
+        printf "%s=%s/%s ",$2,$4,$6
+    }
+    END {print ""}
+' "$trial/results.md"
+END_FILE
+cat > 'src/snapshot.py' <<'END_FILE'
+"""Save private trial records only. Never execute logs or follow paths from them."""
+from contextlib import contextmanager, ExitStack
+from hashlib import sha256
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+
+PHASES = "login stage build one two extras rpm https".split()
+RECEIPTS = (r"results\.md|jobs\.tsv|(?:setup|checksums)\.sha256|"
+            r"(?:history|status|profile|accounting|queue)\.txt|(?:slurm|pbs)-[\w.-]+\.log")
+STEPS = (r"result\.tsv|host\.txt|(?:storage|assess-(?:login|build|compute)|version|host|linkage|"
+         r"hello|packages|installed-metadata|login|smoke|wheels|bases|python(?:-online|-build)?|"
+         r"rpm|candidate-metadata|rpm-plan|local|tar-data|matrix|installed-test|mpi-build|mpi-pin|"
+         r"(?:test|mpi|research)-[12]|build|verify|can-build|fips|preflight|image)\.log")
+COMPARISON = (r"summary\.md|(?:system-only|user-only|system-helpers-only|sources)\.txt|"
+              r"(?:user|system)\.(?:cli|version|helpers|policy|buildcfg|result|output)|"
+              r"build-input\.log|[\w-]+\.(?:system|native|user)\.log|"
+              r"(?:images|binaries|workloads|system|user|rocky|alma|ubuntu|"
+              r"(?:rocky|alma|ubuntu|python)-(?:user|system)\.sif)\.sha256")
+ASSESSMENT = (r"(?:results|actions)\.tsv|(?:namespaces|fuse-device|runtime|mpi-compile|"
+              r"(?:work|build|go|image)-exec|host-policy|can-build|rpm-inputs|python|wheels)\.log")
+RPM = r"(?:files|requires|scripts)\.txt|packages\.sha256"
+MANIFESTS = r"(?:installation|system|mpi|squashfuse|(?:proof|python)(?:-openssl(?:-gcc)?)?)\.sha256"
+HISTORY = r"\d{8}T\d{6}Z-(?:build|verify|preflight|can-build|fips)-\w{8}"
+# Only these exact references are accepted from trial output. Never recurse.
+REFERENCES = (
+    ("Comparison summary ", r"comparisons/[\w-]+", "/summary.md", COMPARISON),
+    ("assessment_file=", r"assessment\.\w{8}", "/results.tsv", ASSESSMENT),
+    ("rpm_workspace=", r"rpm\.\w{8}", "", RPM),
+    ("Private site summary ", r"site-evidence\.\w{8}", "/summary.md", r"(?:summary|brief)\.md"),
+)
+
+
+@contextmanager
+def directory(path):
+    """Open a canonical absolute directory without following any symlink."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_text(fd, name):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("expected one regular file")
+        data = stream.read().decode("utf-8")
+        if "\0" in data or "-----BEGIN " in data:
+            raise ValueError("binary or PEM data")
+        return data
+
+
+def snapshot(work, trial):
+    if (not work.is_absolute() or ".." in work.parts or trial.parent != work
+            or not re.fullmatch(r"finish\.\w{8}", trial.name, re.ASCII)):
+        raise ValueError("expected an absolute WORK and its finish.XXXXXXXX directory")
+    for path in (work, trial):
+        with directory(path) as fd:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("WORK and trial must be private directories you own")
+
+    out = Path(tempfile.mkdtemp(prefix="evidence.", dir=str(work)))
+    missing, hashes, related = [], [], {}
+
+    def save(relative, text):
+        target = out / relative
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        data = text.encode("utf-8")
+        with target.open("xb") as stream:
+            stream.write(data)
+        hashes.append("{}  {}\n".format(sha256(data).hexdigest(), relative))
+
+    def references(text, receipt):
+        for line in text.splitlines():
+            for prefix, pattern, tail, allow in REFERENCES:
+                if not line.startswith(prefix):
+                    continue
+                match = re.fullmatch(re.escape(prefix + str(work) + "/") + "(" + pattern + ")" +
+                                     re.escape(tail), line, re.ASCII)
+                if match:
+                    related[match[1]] = (allow, tail)
+                else:
+                    missing.append("{} ignored an unexpected reference".format(receipt))
+
+    def collect(path, dest, allow, required=(), scan=False):
+        with ExitStack() as stack:
+            try:
+                fd = stack.enter_context(directory(path))
+                names = set(os.listdir(fd))
+            except OSError as exc:
+                if required or not isinstance(exc, FileNotFoundError):
+                    missing.append("{} unavailable or unsafe".format(dest))
+                return set()
+            for name in sorted(names | set(required)):
+                if not re.fullmatch(allow, name, re.ASCII):
+                    continue
+                relative = Path(dest) / name
+                try:
+                    text = read_text(fd, name)
+                except (OSError, ValueError):
+                    missing.append("{} unavailable or unsafe".format(relative))
+                    continue
+                save(relative, text)
+                if scan and (name.endswith(".log") or name == "status.txt"):
+                    references(text, relative)
+                if name == "result.tsv":
+                    for row in text.splitlines():
+                        label, _, state = row.partition("\t")
+                        log = label + ".log"
+                        if (state in ("PASS", "FAIL", "REVIEW", "METADATA", "DRY-RUN", "INVENTORIED", "ASSESSED")
+                                and log not in names and re.fullmatch(STEPS, log, re.ASCII)):
+                            missing.append("{} missing".format(Path(dest) / log))
+            return names
+
+    names = collect(trial, "trial", RECEIPTS, ("results.md", "status.txt", "history.txt"), True)
+    for phase in PHASES:
+        if phase in names:
+            collect(trial / phase, "trial/" + phase, STEPS, ("result.tsv", "host.txt"), True)
+    for folder, (allow, tail) in sorted(related.items()):
+        needed = ("summary.md", "brief.md") if folder.startswith("site-evidence.") else (
+            (tail[1:],) if tail else ("packages.sha256",))
+        collect(work / folder, folder, allow, needed)
+    collect(work, "manifests", MANIFESTS)
+    collect(work / "libseccomp", "manifests/libseccomp", r"files\.sha256")
+    collect(work / "logs", "historical", HISTORY)
+    if missing:
+        save("missing.txt", "\n".join(missing) + "\n")
+        print("Review skipped or missing evidence in", out / "missing.txt")
+    with (out / "SHA256SUMS").open("x", encoding="utf-8") as sums:
+        sums.writelines(sorted(hashes))
+    print("Private snapshot", out)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if len(sys.argv) != 3:
+        sys.exit("Usage: snapshot.py WORK TRIAL")
+    try:
+        snapshot(Path(sys.argv[1]), Path(sys.argv[2]))
+    except (OSError, ValueError) as error:
+        sys.exit("Cannot save snapshot. {}".format(error))
 END_FILE
 cat > 'scripts/assess.sh' <<'END_FILE'
 # shellcheck shell=bash
@@ -1472,6 +2056,42 @@ rpm_plan() (
     echo "Local RPM test passed. Publisher trust, site approval and actual workload tests remain separate."
 )
 
+# Set the caller's installed_cli for both metadata inspection and execution.
+# A separate RPM can be selected explicitly without replacing the site pin.
+select_installed_rpm_cli() {
+    local path choice hash record pinned_path pin=absent
+    if [[ -n ${RPM_APPTAINER:-} ]]; then
+        path=$RPM_APPTAINER
+        choice=RPM_APPTAINER
+    elif [[ -n ${SYSTEM_APPTAINER:-} ]]; then
+        path=$SYSTEM_APPTAINER
+        choice=SYSTEM_APPTAINER
+    else
+        path=$(type -P apptainer || :)
+        choice=PATH
+    fi
+    [[ $path == /* && -f $path && -r $path ]] ||
+        die "No readable installed CLI selected by $choice. Set RPM_APPTAINER to its absolute path."
+    installed_cli=$(readlink -f "$path") || die "Cannot resolve $path."
+    hash=$(digest "$installed_cli") || die "Cannot hash $installed_cli."
+    if [[ -e $WORK/system.sha256 || -L $WORK/system.sha256 ]]; then
+        [[ -f $WORK/system.sha256 ]] || die "Invalid system.sha256. Review the reference from ./check verify."
+        record=$(cat "$WORK/system.sha256") || die "Cannot read system.sha256."
+        [[ $record =~ ^[a-f0-9]{64}"  "/ && $record != *$'\n'* ]] ||
+            die "Invalid system.sha256. Review the reference from ./check verify."
+        pinned_path=${record#*"  "}
+        if [[ $record == "$hash  $installed_cli" ]]; then
+            pin=matched
+        elif [[ $choice == RPM_APPTAINER && $pinned_path != "$installed_cli" ]]; then
+            pin=separate-evaluation
+        else
+            pin=mismatch
+        fi
+    fi
+    printf 'package_cli=installed path=%s selected_by=%s reference_pin=%s sha256=%s\n' "$installed_cli" "$choice" "$pin" "$hash"
+    [[ $pin != mismatch ]] || die "The system Apptainer path or digest changed. Restore the verified module or start a fresh WORK."
+}
+
 # Inspect the actual binaries without invoking them. The reader's own Go
 # release and defaults say nothing about the toolchain used by a packager.
 rpm_fips_file() {
@@ -1501,15 +2121,13 @@ rpm_fips_file() {
 }
 
 rpm_fips() (
-    local package=${1:-} expected=${2:-} pair_id='' dir rows path file role hash target=''
+    local package=${1:-} expected=${2:-} pair_id='' dir rows path file role hash installed_cli=''
     local -a query
     echo "Static inspection only. No RPM code is executed. Runtime mode and approval are untested."
     command -v rpm >/dev/null || die "Select an RPM inspection host."
     if [[ $package == installed ]]; then
-        target=${RPM_APPTAINER:-$(type -P apptainer || :)}
-        [[ $target == /* && -f $target ]] || die "Set RPM_APPTAINER to an installed executable."
-        target=$(readlink -f "$target")
-        package=$(rpm -qf --qf '%{NAME}' "$target") || die "The selected executable is not RPM-owned."
+        select_installed_rpm_cli
+        package=$(rpm -qf --qf '%{NAME}' "$installed_cli") || die "The selected executable is not RPM-owned."
         [[ $package == apptainer || $package == apptainer-site ]] || die "Review the executable's RPM owner."
         query=(-q "$package")
         rpm -q --qf 'installed_package=%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' "$package"
@@ -1533,8 +2151,8 @@ rpm_fips() (
         hash=$(awk -F'|' -v path="$path" '$1==path {print $2}' <<<"$rows")
         [[ $hash =~ ^[0-9a-f]{64}$ ]] || die "Missing $role file digest."
         file=$dir/$role
-        if [[ -n ${target:-} ]]; then
-            [[ $role != cli || $target == "$path" ]] || die "Selected executable does not match the RPM path."
+        if [[ -n $installed_cli ]]; then
+            [[ $role != cli || $installed_cli == "$path" ]] || die "Selected executable does not match the RPM path."
             cat "$path" > "$file"
         else
             rpm2cpio "$package" | cpio --quiet -i --to-stdout ".$path" > "$file"
@@ -1542,7 +2160,7 @@ rpm_fips() (
         [[ $(digest "$file") == "$hash" ]] || die "$role content differs from RPM metadata."
         rpm_fips_file "$file" "$role"
     done
-    if [[ -z ${target:-} ]]; then verify "$package" "$expected"; fi
+    if [[ -z $installed_cli ]]; then verify "$package" "$expected"; fi
     echo "rpm_metadata=MATCHED runtime=UNTESTED approval=UNTESTED"
 )
 
@@ -1604,11 +2222,11 @@ cat > 'scripts/installed.sh' <<'END_FILE'
 installed_test() {
     # runtime_helpers and container_test consume the caller's role.
     # shellcheck disable=SC2034
-    local APP=${RPM_APPTAINER:-} runtime_role=system package lib pkgfile digest_before
+    local APP installed_cli runtime_role=system package lib pkgfile digest_before
     local IMAGE=$IMAGE IMAGE_MANIFEST=$IMAGE_MANIFEST dir
-    if [[ -z $APP ]]; then APP=$(type -P apptainer || :); fi
-    [[ $APP == /* && -x $APP ]] || die "Set RPM_APPTAINER to the installed CLI's absolute path."
-    APP=$(readlink -f "$APP")
+    select_installed_rpm_cli
+    APP=$installed_cli
+    [[ -x $APP ]] || die "The installed CLI is not executable here."
     package=$(rpm -qf --qf '%{NAME}' "$APP") || die "No owning RPM for $APP."
     printf 'installed_package=%s cli=%s\n' "$(rpm -q "$package")" "$APP"
     rpm -q --qf 'vendor=%{VENDOR} arch=%{ARCH} source=%{SOURCERPM}\n' "$package"
@@ -1939,6 +2557,7 @@ cat > 'src/status.py' <<'END_FILE'
 """Summarize existing evidence only. Never execute or source log contents."""
 from pathlib import Path
 from datetime import datetime, timezone
+from hashlib import sha256
 import os
 import re
 import sys
@@ -1947,11 +2566,16 @@ import tempfile
 ASSESS = ("assess-login", "assess-build", "assess-compute")
 RPM_METADATA = ("rpm-fips", "rpm-fips-installed")
 RESEARCH = ("research-1", "research-2")
-STAGES = ASSESS + ("packages", "can-build", "preflight", "verify", "build", "image", "linkage", "hello", "login", "test", "test-1",
+STAGES = ASSESS + ("packages", "host", "fips", "can-build", "preflight", "verify", "build", "version",
+          "image", "linkage", "hello", "login", "test", "mpi-build", "test-1",
           "test-2", "stage-images", "matrix", "python-image", "python", "python-online", "python-build",
           "feature", "rpm", "rpm-plan", "rpm-test", "storage", "smoke", "mpi-1", "mpi-2") + RPM_METADATA + RESEARCH
 SCOPED = {"image", "linkage", "hello", "login", "test", "test-1", "test-2",
           "storage", "smoke", "mpi-1", "mpi-2"}
+PYTHON = {"python-image", "python", "python-online", "python-build"}
+PAIRED = {"login", "test", "test-1", "test-2"}
+OPTIONAL_PAIR = {"matrix", "python-build", "feature", *RESEARCH}
+MPI = {"mpi-1", "mpi-2", "test-1", "test-2"}
 CORE = {"verify", "build", "login", "test", "test-1", "test-2"}
 SHA = "[0-9a-f]{64}"
 
@@ -1963,16 +2587,31 @@ def first(pattern, text, default=""):
 
 def read_attempt(log):
     text = log.read_text(errors="replace").rstrip()
-    stage = first(r"^stage=(\S+)", text.split("\n", 1)[0])
+    # Logs can include complete nested stages (e.g. mpi-build and ranks).
+    # Only the outer header identifies the launcher and the stage under test.
+    header, scheduler, evidence = (text.split("\n", 3) + ["", ""])[:3]
+    stage = first(r"^stage=(\S+)", header)
     if stage not in STAGES:
         return None
-    result = re.fullmatch(r"(PASS|FAIL) " + re.escape(stage) + r"(?: \(exit \d+\))?", text.split("\n")[-1])
-    selected = first(r"^selected_sif_sha256=(" + SHA + r")$", text)
-    if not selected:
-        selected = first(r"^SIF SHA-256 (" + SHA + r")\b", text)
-    if not selected:
-        selected = first(r"^(" + SHA + r")  /.*\.sif$", text)
-    outcome = result[1] if result else "INCOMPLETE"
+    last = text.rsplit("\n", 1)[-1]
+    outcome = "PASS" if last == "PASS " + stage else "INCOMPLETE"
+    if re.fullmatch("FAIL " + re.escape(stage) + r"(?: \(exit \d+\))?", last):
+        outcome = "FAIL"
+    digests = set(re.findall(r"^(?:selected_sif_sha256=|SIF SHA-256 )(" + SHA + r")(?:$|\. )", text, re.M))
+    if stage in ("image", "python-image"):
+        digests.update(re.findall(r"^(" + SHA + r")  /.*\.sif$", text, re.M))
+    if stage in RESEARCH:
+        digests.update(re.findall(r"^research_sif_sha256=(" + SHA + r")$", text, re.M))
+    job_re = r"^slurm_job=(\S+ pbs_job=\S+)$"
+    job = first(job_re, scheduler, "unknown")
+    if outcome == "PASS":
+        if len(digests) > 1:
+            outcome = "MIXED IMAGES"
+        elif (any(record != job for record in re.findall(job_re, text, re.M)) or
+              (job != "unknown" and "none" not in job.split(" pbs_job="))):
+            outcome = "MIXED JOBS"
+        elif re.search(r"^host_fips=\S+ require_host_fips=0$", text, re.M) and stage not in ASSESS:
+            outcome = "LAB ONLY"
     if stage in ASSESS and outcome == "PASS":
         outcome = "ASSESSED"
     if stage == "packages":
@@ -1980,11 +2619,88 @@ def read_attempt(log):
     if stage in RPM_METADATA:
         outcome = {"PASS": "METADATA MATCH", "FAIL": "REVIEW"}.get(outcome, outcome)
     return dict(stage=stage, result=outcome,
-                host=first(r"^stage=\S+ host=(\S+)", text, "?"),
-                utc=first(r"^stage=.*? utc=(\S+)", text, "?"),
-                job=first(r"^slurm_job=(.*)", text, "unknown").replace(" pbs_job=", "/"),
+                host=first(r"^stage=\S+ host=(\S+)", header, "?"),
+                utc=first(r"^stage=.*? utc=(\S+)", header, "?"),
+                uid=first(r"^stage=.*? uid=(\d+)", header, "?"),
+                job=job.replace(" pbs_job=", "/"),
                 flag=first(r"^host_fips=(\S+)", text, "unrecorded"),
-                selected=selected, path=log, text=text)
+                evidence=evidence if evidence.startswith("evidence_v=") else "",
+                selected=next(iter(digests)) if len(digests) == 1 else "", path=log, text=text)
+
+
+def manifests(work):
+    """Snapshot the workspace records once. They do not revalidate installed files."""
+    result = {}
+    for key, name in (("installation", "installation"), ("reference", "system"), ("mpi", "mpi")):
+        path = work / (name + ".sha256")
+        if path.is_file() and not path.is_symlink():
+            data = path.read_bytes()
+            result[key] = (sha256(data).hexdigest(), data.decode(errors="replace").splitlines())
+    return result
+
+
+def check_inputs(rec, records, paired):
+    """Do not promote a successful result from another executable or comparison mode."""
+    stage, text = rec["stage"], rec["text"]
+    header = dict(re.findall(r"(\w+)=(\S+)", rec["evidence"]))
+    if rec["evidence"] and (header.get("evidence_v") != "1" or header.get("compare_system") not in ("0", "1")):
+        return "CHECK HEADER"
+    if stage in OPTIONAL_PAIR:
+        standalone = re.search(r"^System UNTESTED and user build |^\| .* \| Standalone \|$", text, re.M)
+        if paired and (standalone or header.get("compare_system") == "0"):
+            return "STANDALONE ONLY"
+        if not paired and header.get("compare_system") == "1":
+            return "PAIRED ONLY"
+    uses = []
+    if stage in (SCOPED - {"storage"}) | PYTHON | OPTIONAL_PAIR | {"build", "version"}:
+        uses.append("installation")
+    if stage in PAIRED or stage == "verify" or (stage in OPTIONAL_PAIR and paired):
+        uses.append("reference")
+    if stage in MPI or stage == "mpi-build":
+        uses.append("mpi")
+    for key in uses:
+        recorded = header.get(key + "_sha256")
+        current, rows = records.get(key, (None, []))
+        # These stages create their own output after the header. The first
+        # paired MPI job can also invoke mpi-build inside its own transcript.
+        creates = (stage in ("build", "verify", "mpi-build") or
+                   (key == "mpi" and recorded == "none" and stage in ("test-1", "test-2")))
+        if header:
+            if creates:
+                if not rows or not set(rows).issubset(text.splitlines()):
+                    return "CHECK " + key.upper()
+            elif not recorded or recorded != current:
+                return "CHECK " + key.upper()
+            elif any(value != current for value in re.findall(
+                    r"^evidence_v=1 .* " + key + r"_sha256=(\S+)", text, re.M)):
+                return "CHECK " + key.upper()
+        # Older transcripts often include the private binary hashes directly.
+        # Retain valid historical results, but reject contradictory records.
+        for row in rows:
+            digest, sep, path = row.partition("  ")
+            if sep and re.fullmatch(SHA, digest):
+                hashes = set(re.findall(r"^(" + SHA + r")  " + re.escape(path) + "$", text, re.M))
+                if hashes and hashes != {digest}:
+                    return "CHECK " + key.upper()
+    return "PASS"
+
+
+def python_selection(image, selected):
+    path = os.environ.get("PYTHON_IMAGE")
+    if path == str(image):
+        return selected
+    manifest = os.environ.get("PYTHON_MANIFEST")
+    if path and manifest and Path(path).is_file() and Path(manifest).is_file():
+        line = Path(manifest).read_text(errors="replace").strip()
+        match = re.fullmatch("(" + SHA + ")  " + re.escape(path), line)
+        if match:
+            digest = sha256()
+            with Path(path).open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            if digest.hexdigest() == match[1]:
+                return match[1]
+    return ""
 
 
 def action_summary(scans):
@@ -2013,17 +2729,19 @@ def site_brief(latest, stamp, selected, research_sha, actions):
     lines = ["# Site trial for Apptainer", "", "Prepared " + stamp + ". Private draft for site review.",
              "", "Primary SIF  " + (selected or "unselected"),
              "Research SIF  " + (research_sha or "unselected"), "",
-             "Latest evidence in this workspace. Confirm the host classes and inputs before signing off.",
-             "", "| Check | Result | Host | UTC | UID | Host FIPS flag |",
-             "| --- | --- | --- | --- | --- | --- |"]
-    fields = [("can-build", "Source prerequisites"), ("build", "Private installation"),
-              ("image", "Local SIF assembly")]
+             "Each row is an independent attempt. Confirm the hosts, job IDs and inputs before signing off.",
+             "", "| Check | Result | Host | UTC | UID | Host FIPS flag | Job Slurm/PBS |",
+             "| --- | --- | --- | --- | --- | --- | --- |"]
+    fields = [("host", "Runtime prerequisites"), ("fips", "Go provider probe"),
+              ("can-build", "Source prerequisites"), ("build", "Private installation"),
+              ("version", "Installation audit"), ("image", "Local SIF assembly"),
+              ("linkage", "Image loader"), ("hello", "Image greeting"), ("mpi-build", "MPI compilation")]
     if "login" in CORE:
         fields += [("login", "Paired login check"), ("test", "Paired local capabilities"),
                    ("test-1", "Paired one-node MPI"), ("test-2", "Paired two-node MPI")]
     else:
         fields += [("smoke", "Single-host smoke test"), ("mpi-1", "One-node MPI"), ("mpi-2", "Two-node MPI")]
-    fields += [("matrix", "Distribution images"), ("python", "Python install"),
+    fields += [("matrix", "Distribution images"), ("python-image", "Python SIF assembly"), ("python", "Python install"),
                ("python-online", "Python HTTPS"), ("python-build", "Python recipe and install"),
                ("feature", "Data SIF feature"), ("research-1", "One-node LAMMPS"),
                ("research-2", "Two-node LAMMPS"), ("packages", "Repository inventory"),
@@ -2033,12 +2751,9 @@ def site_brief(latest, stamp, selected, research_sha, actions):
     for stage, label in fields:
         rec = latest.get(stage)
         if not rec:
-            lines.append("| {} | UNTESTED | | | | |".format(label))
+            lines.append("| {} | UNTESTED | | | | | |".format(label))
             continue
-        uid = first(r"^stage=.*? uid=(\d+)", rec["text"], "?")
-        lab = " (lab)" if "require_host_fips=0" in rec["text"] else ""
-        lines.append("| {} | {}{} | {} | {} | {} | {} |".format(
-            label, rec["result"], lab, rec["host"], rec["utc"], uid, rec["flag"]))
+        lines.append("| {label} | {result} | {host} | {utc} | {uid} | {flag} | {job} |".format(label=label, **rec))
     lines.extend(actions)
     lines.extend(["", "Each result covers its own inputs. See [the evidence](summary.md) for versions, "
                   "per-host prerequisites, comparison logs and any differences between installations.",
@@ -2057,51 +2772,79 @@ def site_brief(latest, stamp, selected, research_sha, actions):
 
 def summarize(work, image, selected, research_sha=""):
     latest = {}
+    hosts = {}
+    records = manifests(work)
+    python_sha = python_selection(image, selected)
     counts = {}
     other = 0
+    python_other = 0
     research_other = 0
-    scans = {}
-    logs = sorted((work / "logs").glob("*"), key=lambda p: (p.stat().st_mtime_ns, p.name))
+    logs = (work / "logs").glob("*")
     for file in logs:
-        if not file.is_file():
+        if not file.is_file() or file.is_symlink():
             continue
         rec = read_attempt(file)
         if not rec:
             continue
         stage = rec["stage"]
+        # Prefer the start recorded by the launcher. Copying a log or a
+        # long-running old job finishing late should not mask a newer attempt.
+        modified = file.stat().st_mtime_ns
+        when = rec["utc"]
+        if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", when):
+            when = datetime.fromtimestamp(modified / 1e9, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec["order"] = (when, modified, file.name)
+        digest = rec["selected"]
         if stage in RESEARCH:
-            digest = first(r"^research_sif_sha256=(" + SHA + r")$", rec["text"])
             if research_sha and digest and digest != research_sha:
                 research_other += 1
                 continue
             if rec["result"] == "PASS" and (not digest or not research_sha):
                 rec["result"] = "CHECK RESEARCH IMAGE"
-        if stage in ASSESS:
-            scans[stage, rec["host"]] = rec
-        if stage in SCOPED and rec["selected"] and rec["selected"] != selected:
-            other += 1
-            continue
-        if stage in SCOPED and not rec["selected"] and rec["result"] == "PASS":
-            rec["result"] = "UNVERIFIED IMAGE"
-        latest[stage] = rec
+        if stage in PYTHON:
+            if python_sha and digest and digest != python_sha:
+                python_other += 1
+                continue
+            if rec["result"] == "PASS" and (not digest or not python_sha):
+                rec["result"] = "CHECK PYTHON IMAGE"
+        if stage in SCOPED or stage in ("verify", "preflight"):
+            if digest and digest != selected:
+                other += 1
+                continue
+            if stage in SCOPED and not digest and rec["result"] == "PASS":
+                rec["result"] = "UNVERIFIED IMAGE"
+        if stage == "rpm-test" and rec["result"] == "PASS" and (not digest or (selected and digest != selected)):
+            rec["result"] = "CHECK RPM IMAGE"
+        if rec["result"] == "PASS":
+            rec["result"] = check_inputs(rec, records, "login" in CORE)
+        key = (stage, rec["host"])
+        if key not in hosts or rec["order"] > hosts[key]["order"]:
+            hosts[key] = rec
+        if stage not in latest or rec["order"] > latest[stage]["order"]:
+            latest[stage] = rec
         counts[stage] = counts.get(stage, 0) + 1
+    scans = {key: rec for key, rec in sorted(hosts.items()) if key[0] in ASSESS}
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = ["# Apptainer site evidence", "", "Generated " + stamp, "",
              "Primary image  " + str(image), "SHA-256  " + (selected or "no verified image"),
              "", "Latest recorded attempt per stage in this WORK. Primary image checks are filtered by digest.",
-             "Other stages have separate inputs. See the logs for exact toolchains, images and settings.",
+             "Each row describes one launch host and job. Rows may come from different attempts.",
+             "CHECK results need review against the selected inputs. Older logs may lack manifest identities.",
              "Omitted earlier attempts ({}), runs on other primary images ({}). Run ./check report for history.".format(
                  sum(counts.values()) - len(latest), other), "",
              "| Stage | Result | Host | UTC | Host FIPS | Job Slurm/PBS |",
              "| --- | --- | --- | --- | --- | --- |"]
-    detail = ["", "## Recorded binaries", ""]
+    detail = ["", "## Recorded binaries", "",
+              "Current workspace manifests. Status does not revalidate executable files.", ""]
+    if python_sha or python_other:
+        detail.extend(["Python SIF manifest selection  " + python_sha,
+                       "Other Python images omitted  " + str(python_other)])
     if research_sha or research_other:
         detail.extend(["Research SIF selection  " + research_sha,
                        "Other research images omitted  " + str(research_other)])
-    for name in ("system.sha256", "installation.sha256"):
-        record = work / name
-        if record.is_file():
-            detail.extend("    " + line for line in record.read_text(errors="replace").splitlines())
+    for key, (identity, rows) in records.items():
+        detail.append("    {}_sha256={}".format(key, identity))
+        detail.extend("    " + line for line in rows)
     for stage in STAGES:
         rec = latest.get(stage)
         if not rec:
@@ -2116,7 +2859,7 @@ def summarize(work, image, selected, research_sha=""):
             detail.append("Comparison  " + summary)
         # Only quote the recorded result fields, never whole logs or shell settings.
         for line in dict.fromkeys(text.splitlines()):
-            if re.match(r"^(?:PRETTY_NAME=|Existing Apptainer on PATH:|System .* and user build |"
+            if re.match(r"^(?:evidence_v=|PRETTY_NAME=|Existing Apptainer on PATH:|System .* and user build |"
                         r"expected_version=|APPTAINER_SUID_INSTALL=|go version go|host_fips=|"
                         r"go_fips_enabled=|fips_backend=|sha256_provider=|inside_image_fips_probe=|planned_package=|"
                         r"\s*MPI_(?:RESULT=|TIMING=|LIBRARY |MAPPED |(?:native|system|user) run)|"
@@ -2131,6 +2874,19 @@ def summarize(work, image, selected, research_sha=""):
                         r"selected_sif_sha256=|storage role=|ERROR |FATAL:|\| [\w-]+ \| |"
                         r"Advertised commands|Helper names)", line):
                 detail.append("    " + line)
+    warnings = []
+    for (stage, host), rec in sorted(hosts.items()):
+        if stage in ASSESS or rec is latest[stage] or rec["result"] in ("PASS", "INVENTORIED", "METADATA MATCH"):
+            continue
+        warnings.extend(["", "Other host to review  {stage} on {host}, job {job}, {utc}, {result}.".format(**rec)])
+        detail.extend(["", "Log for {} on {}  {}".format(stage, host, rec["path"])])
+    # A site may have installed more than one RPM. Metadata from one CLI
+    # cannot describe the binary exercised by an independent runtime test.
+    rpm_ids = {first(r"^package_cli=installed .* sha256=(" + SHA + r")$", latest[name]["text"])
+               for name in ("rpm-fips-installed", "rpm-test") if name in latest}
+    if len(rpm_ids - {""}) > 1:
+        warnings.extend(["", "Installed RPM metadata and execution refer to different CLI hashes. Review both logs."])
+    lines.extend(warnings)
     if scans:
         lines.extend(["", "## Host readiness", "",
                       "Latest assessment per role and host. CANDIDATE still needs a workload test.",
@@ -2160,24 +2916,23 @@ def summarize(work, image, selected, research_sha=""):
         lines.extend(["", first(r"^(latest_visible_rpm=.*)$", latest["packages"]["text"],
                                 "Repository candidate unknown. See the package inventory log.")])
     login = latest.get("login")
-    if login and login["result"] == "PASS":
-        lines.extend(["", "Login passed on this image. Both runtimes kept the host UID, changed namespaces and returned the writable bind."])
-        if login["text"].count("inside_image_fips_probe=passed") >= 2:
+    if "login" in CORE and login and login["result"] == "PASS":
+        lines.extend(["", "Login passed on this image on {}. Both runtimes kept the host UID, changed namespaces and returned the writable bind.".format(login["host"])])
+        if all(re.search(r"^" + side + r" runtime\n(?:\n|    .*\n)*?    inside_image_fips_probe=passed$",
+                         login["text"], re.M) for side in ("system", "user")):
             lines.append("Both login runs recorded the in-image FIPS probe passing.")
-    for stage in ("build", "can-build", "preflight", "verify"):
+    for stage in ("build", "fips", "can-build", "preflight", "verify"):
         rec = latest.get(stage)
         if rec and rec["result"] == "PASS":
             mode = first(r"^(fips_backend=redhat-openssl openssl_fips_enabled=true.*|go_fips_enabled=true .*)$", rec["text"])
             if mode:
-                lines.extend(["", "Host probe during " + stage + "  " + mode])
-                if "require_host_fips=0" in rec["text"]:
-                    lines.append("LAB ONLY. The host FIPS requirement was disabled.")
+                lines.extend(["", "Host probe during {} on {}  {}".format(stage, rec["host"], mode)])
                 break
     if not latest:
         lines.extend(["", "No matching records found. Check WORK and the image settings."])
     lines.extend(["", "FIPS evidence covers recorded host flags and probe processes only. Formal approval requires site review.",
                   "A pass applies only to the tested workload. Inspect version, helper and policy differences before recommending deployment."])
-    return lines, detail, site_brief(latest, stamp, selected, research_sha, actions)
+    return lines, detail, site_brief(latest, stamp, selected, research_sha, warnings + actions)
 
 
 if __name__ == "__main__":
@@ -3338,6 +4093,29 @@ exercise_feature() {
 list_image() { "$APP" sif list "$IMAGE"; }
 inspect_image() { "$APP" inspect "$IMAGE"; }
 
+compare_builds() {
+    # Keep host files outside the report directory. The comparison name is
+    # unique and mkdir refuses to reuse an existing tree.
+    local sandbox=$WORK/build-input.${comparison##*/}
+    # An if around populate_rootfs would disable errexit inside it. Wait for
+    # a separate shell so neither builder can receive a partial directory.
+    (
+        set -e
+        mkdir "$sandbox"
+        populate_rootfs "$sandbox"
+    ) > "$comparison/build-input.log" 2>&1 &
+    if wait "$!"; then
+        pair build-sif exercise_feature build "$sandbox"
+    else
+        failed=$((failed+1))
+        total=$((total+1))
+        echo "Failed to prepare the shared build input. See $comparison/build-input.log" >&2
+        tail -8 "$comparison/build-input.log" >&2 || :
+        echo '| build-sif | BLOCKED | BLOCKED | FAIL preparing input. See build-input.log |' | tee -a "$summary"
+    fi
+    pair rebuild-sif exercise_feature repack "$IMAGE"
+}
+
 site_cases() {
     local label sha path script mode extra dir count=0 labels=" "
     [[ -r $SITE_CASES && -f $SITE_CASES ]] || die "Cannot read SITE_CASES."
@@ -3424,11 +4202,7 @@ compare_runtimes() {
     pair clean-environment exercise_feature environment
     pair temporary-overlay exercise_feature tmpfs
     if [[ -z ${SIF:-} && $nodes == 0 ]]; then
-        local sandbox
-        sandbox=$(mktemp -d "$WORK/build-input.XXXXXXXX")
-        (populate_rootfs "$sandbox")
-        pair build-sif exercise_feature build "$sandbox"
-        pair rebuild-sif exercise_feature repack "$IMAGE"
+        compare_builds
     fi
     if [[ -n ${SITE_CASES:-} ]]; then site_cases; fi
     if [[ ${RUN_PYTHON:-0} == 1 ]]; then
@@ -3471,7 +4245,7 @@ compare_runtimes() {
     if ((nodes)) && [[ ${AP_MPI_TIMING:-0} == 1 && $native_result != PASS ]]; then
         die "The requested native MPI baseline failed. Review $comparison/mpi-$nodes.native.log."
     fi
-    ((failed == 0)) || die "$failed paired checks failed. Review the two logs for each failing row."
+    ((failed == 0)) || die "$failed paired checks failed. Review $summary and the related logs."
 }
 END_FILE
 cat > 'scripts/report.sh' <<'END_FILE'
@@ -3939,30 +4713,34 @@ fi
 END_FILE
 sha256sum -c <<'END_HASHES'
 5402c60f21d63a8f7eb1bc7f3081256f6a5dd0c8a447d55821bf9ba91174cbda  .gitignore
-f3e40e96ac6531de14eafb1146788a38f8cea658acf3b5eddee49ffd3dc283ec  check
+4b65c9bbb451464cac413feaa6fb37c8c0104e1f588e1dc9983bed56dcd89c48  check
 7f6b3b39a205df231bd9273db192fa00724edfbdd601c576a27d6bf7bac17aab  submit
+a523909273a2388f26d7d55e06c63286344a6edce93cc63b60fb9d5ff93546f3  finish
 5ab51ba64adad4fbfcd1d1920a68b8b099e78a31dd3935c622ac20dd208ab577  survey.sh
 e221568baaf035c1cec9d8e6ba159e6c24f4f37d56d98f589e1d7b7de3e7cbda  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
+97dea069087eaa6785ac9b942d99366b1a13fadcb2cb697204190cf8d0f4a29e  jobs/finish.slurm
+ca005d1e9c0582ae264eda5c933843ba2dec0222861c7c7ee98d0a207a5428c4  scripts/results.sh
+ca52a3619f8c1d62b17ed4777290a4edc393e8e362315be94d3a0e207580421d  src/snapshot.py
 b4fdbc0c20b3583d963bc06c182b1eb1f5a1a578e3120accb1875add7f9bcf76  scripts/assess.sh
 96e0ee14146f9f5a55691ea13e3896026462eb74d8f9c04606a997cfb9375735  scripts/packages.sh
 fd5a64598d869bd0219441cf73eb1434518efa0d46dbe5fce617a755c7b97bb2  scripts/research.sh
 9d03b06b64ac4281ebd7112783540c8616e08e746d2c7fc4c691da0aab5649b3  src/lj.in
 53b030e6a890b00b0b4fb51e1995da3bfd61759f1c55cf12619e6eb50ae10fe7  examples/research.def
-60f50b886b1cc0a9bfe0107cc7b8b2cb2d984d8c3966574e866fb6f5e7376253  scripts/rpm.sh
-d504fe10121b78477d7d7eb109aed877409a1a996d4a084fcbfd0c49bdac0a75  scripts/installed.sh
+a4952608dd2762a5cabbe83ad56282278843a7402d59d02f26c14d675c4589eb  scripts/rpm.sh
+16a46926114b27ac55a257ff2bccaeb28d68bde42985961f483214c089a047e1  scripts/installed.sh
 5fef2254e5f730613eb0653c360c5ed1bf69cd10bee369797d379d8876410e86  scripts/apptainer-site.spec
 d2f4d992713049fd98cbac1da5905747a7ecdd379ddfc77dffa534cba21b0920  scripts/workloads.sh
 91683d967c939317a87846e42ad3b10586b4f48f7c78baaf71b41b1c036f24ed  scripts/compute.sh
 b49933023a5e899c7297c1f0c44dbef2198817900672cb9ca43b70564383855e  jobs/compute.slurm
 954aff0fed664e56a8e97bc524fd8c1ee65d7a3c4fb6fe0fd2eac8e389ed548d  jobs/compute.pbs
-63bf1f0a39dd2f6271fd9e0dcfcfc4cda34bda44f878f3716e20c66af959ba97  src/status.py
+022e7aeebcaa10ff0f7c57a5a69330f002aaba0a0d6abddf7ceed979649e23ca  src/status.py
 b0fe86028c8a92a5969fb2776bd5f1504b57edf7f0cd81fdee782d1cf2f07be8  scripts/release.sh
 2acd7ff38de6e51fabe111dfa447f0c94dfefe25aa7907b76522d179b449379d  scripts/build.sh
 0591c4c14b5d260b9506a5e2dc029419e5de4353b98e4bdfeba2d57194199853  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
 adc509a718afcac7f224b2c72182e7b336cd62e5cbadc780d933dd5a528b365b  scripts/mpi.sh
-9f6a3ec0cc30d40268171bda0b1bef245bbebfcbcd9970d671aca7086d3ddaea  scripts/compare.sh
+c57ad2e357b518943203634cf4ad55acb2d5bc275ca503f3f27e9a6880a07937  scripts/compare.sh
 06456d7d40cebebaac45ede4202e5450d3393ac86daf859b99f88b818ee6ba63  scripts/report.sh
 c26c134f3ab6efa134103929c2e63e4652101c7544e03850f9e2998d72fbc878  src/fips.go
 22094967d020e0a1e6d8488389aa74a9d50350fb82831ca5f164635ba317123e  src/fips_redhat.go
@@ -3976,7 +4754,7 @@ a7bdfcc69771b528df8264f3858ce694b7ea19af3818a1195d08f34c56b8f241  jobs/build.slu
 c91f1a9243e896d0d4161ef181612bef47edd2b5b44e6842941e9b4cb169e6fb  jobs/two.slurm
 107b73150d50e2284c4c751d9bfb8abced3b950b14aeec7571515320bc672c7d  jobs/two.pbs
 END_HASHES
-chmod 700 check submit survey.sh scripts/report.sh jobs/*
+chmod 700 check submit finish survey.sh scripts/report.sh jobs/*
 echo 'PASS setup'
 END_APPTAINER_KIT
 ```

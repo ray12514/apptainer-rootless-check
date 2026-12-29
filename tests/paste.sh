@@ -19,7 +19,8 @@ test -x "$kit/check"
 "$kit/check" help | grep -F './check login'
 (
     cd "$kit"
-    for name in .gitignore check submit site.example.sh site-cases.example scripts/* src/* jobs/* examples/research.def; do
+    test -x finish
+    for name in .gitignore check submit finish survey.sh site.example.sh site-cases.example scripts/* src/* jobs/* examples/research.def; do
         cmp "$ROOT/$name" "$name"
     done
     [[ ! -e work && ! -e site.local.sh && -d dist ]]

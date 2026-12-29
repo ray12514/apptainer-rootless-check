@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# Continue a site trial using the existing private installation and proof image.
+set -eo pipefail
+umask 077
+cd "$(dirname "$0")"
+root=$(pwd -P)
+die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
+usage() {
+    echo "Usage: ./finish login | stage | preview | submit [Slurm flags] | results | https | rpm"
+    echo "See FINISH.md. Only submit schedules jobs. Existing proof images and builds are reused."
+}
+action=${1:-help}
+case $action in
+    help|--help|-h) usage; exit ;;
+    submit|preview) ;;
+    login|results|stage|rpm|https) [[ $# == 1 ]] || die "Unexpected arguments" ;;
+    worker) [[ $# == 3 && $2 =~ ^(one|two|extras)$ && ${SLURM_JOB_ID:-} =~ ^[0-9]+$ ]] || die "Expected Slurm worker." ;;
+    *) usage >&2; exit 2 ;;
+esac
+shift
+[[ $(uname -s) == Linux && $UID == "$EUID" && $UID != 0 ]] || die "Use your ordinary Linux account."
+if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+set -euo pipefail
+umask 077
+export WORKDIR
+WORK=${WORK:-$root/work}
+[[ $WORK == /* && -d $WORK && -O $WORK ]] || die "No existing private WORK here. See FINISH.md."
+WORK=$(cd "$WORK" && pwd -P)
+[[ $WORK =~ ^/[a-zA-Z0-9_./+-]+$ && $(stat -c %a "$WORK") =~ ^[02]?700$ ]] || die "Use the private WORK from the passing run."
+export WORK
+export COMPARE_SYSTEM=${COMPARE_SYSTEM:-1} REQUIRE_HOST_FIPS=${REQUIRE_HOST_FIPS:-1}
+# Restore only an unambiguous built-in fixture. An explicit site selection
+# always wins. No log content is evaluated as shell input.
+restore_choice() {
+    local previous=$1 openssl gcc
+    [[ -z ${SIF:-} ]] || return 0
+    case $previous in
+        proof-openssl-gcc) openssl=1; gcc=1 ;;
+        proof-openssl) openssl=1; gcc=0 ;;
+        *) return 0 ;;
+    esac
+    if [[ ${PROOF_OPENSSL:-$openssl} == "$openssl" && ${PROOF_GCC:-$gcc} == "$gcc" ]]; then
+        export PROOF_OPENSSL=$openssl PROOF_GCC=$gcc
+    fi
+}
+previous_login() {
+    local log sha name os i
+    local -a logs=("$WORK"/logs/*-login-*)
+    os=$(grep -E '^(ID|VERSION_ID)=' /etc/os-release || :)
+    [[ -n $os ]] || return 0
+    for ((i=${#logs[@]}-1; i>=0; i--)); do
+        log=${logs[i]}
+        [[ -f $log && ! -L $log ]] || continue
+        [[ $(tail -1 "$log") == "PASS login" ]] || continue
+        [[ $(grep -E '^(ID|VERSION_ID)=' "$log" || :) == "$os" ]] || return 0
+        sha=$(sed -n 's/^selected_sif_sha256=//p' "$log" | head -n 1)
+        [[ $sha =~ ^[a-f0-9]{64}$ ]] || return 0
+        for name in proof-openssl-gcc proof-openssl; do
+            if [[ -r $WORK/$name.sha256 && $(<"$WORK/$name.sha256") == "$sha  $WORK/$name.sif" ]]; then
+                restore_choice "$name"
+                return 0
+            fi
+        done
+        return 0
+    done
+    return 0
+}
+if [[ -z ${MPICC:-} && -n ${CRAY_MPICH_DIR:-}${CRAYPE_VERSION:-}${PE_ENV:-} ]] && type -P cc >/dev/null; then
+    export MPICC=cc
+fi
+export MPICC=${MPICC:-mpicc}
+# Keep separate application failures out of the two-rank dependency.
+export AP_MPI_TIMING=1 RUN_PYTHON=0
+pointer=$WORK/finish.current
+
+profile() {
+    printf 'WORK=%s\nCOMPARE_SYSTEM=%s\nREQUIRE_HOST_FIPS=%s\nPROOF_OPENSSL=%s\nPROOF_GCC=%s\n' \
+        "$WORK" "$COMPARE_SYSTEM" "$REQUIRE_HOST_FIPS" "$PROOF_OPENSSL" "$PROOF_GCC"
+    printf 'SIF=%s\nSIF_SHA256=%s\nMPICC=%s\nRESEARCH_SHA256=%s\n' \
+        "${SIF:-}" "${SIF_SHA256:-}" "$MPICC" "${RESEARCH_SHA256:-}"
+}
+setup_hashes() {
+    local -a files=(check finish scripts/*.sh src/*.py src/*.go src/mpi.c src/lj.in scripts/apptainer-site.spec jobs/finish.slurm)
+    if [[ -f site.local.sh ]]; then files+=(site.local.sh); fi
+    sha256sum "${files[@]}"
+}
+matches() {
+    profile | cmp -s - "$trial/profile.txt" &&
+        setup_hashes | cmp -s - "$trial/setup.sha256" &&
+        sha256sum --quiet -c "$trial/checksums.sha256"
+}
+begin() {
+    phase=$1
+    dir=$trial/$phase
+    mkdir "$dir" || die "$phase already recorded. Keep the existing evidence. See FINISH.md to repeat."
+    {
+        printf 'phase=%s host=%s uid=%s utc=%s\n' "$phase" "$(hostname)" "$UID" "$(date -u +%FT%TZ)"
+        grep -E '^(PRETTY_NAME|ID|VERSION_ID)=' /etc/os-release || :
+        uname -rm
+        printf 'slurm_job=%s partition=%s account=%s nodes=%s\n' "${SLURM_JOB_ID:-none}" \
+            "${SLURM_JOB_PARTITION:-unknown}" "${SLURM_JOB_ACCOUNT:-unknown}" "${SLURM_JOB_NUM_NODES:-unknown}"
+        printf 'MPI wrapper=%s location=%s\n' "$MPICC" "$(type -P "$MPICC" || echo absent)"
+        printf 'Loaded modules=%s\n' "${LOADEDMODULES:-unrecorded}"
+    } | tee "$dir/host.txt"
+    : > "$dir/result.tsv"
+    failed=0
+}
+record() {
+    printf '%s\t%s\n' "$1" "$2" | tee -a "$dir/result.tsv"
+}
+# Each probe runs as a separate process with its own error handling. Do not
+# short-circuit unrelated comparisons or treat a completed scan as a pass.
+step() {
+    local label=$1 state=PASS
+    shift
+    rc=0
+    echo "Checking $label"
+    ./check "$@" > "$dir/$label.log" 2>&1 || rc=$?
+    if ((rc)); then
+        state=FAIL
+        failed=1
+        case $label in packages|installed-metadata|candidate-metadata) state=REVIEW ;; esac
+    else
+        case $label in
+            assess-*) state=ASSESSED ;;
+            packages) state=INVENTORIED ;;
+            *-metadata) state=METADATA ;;
+            rpm-plan) state=DRY-RUN ;;
+        esac
+    fi
+    record "$label" "$state"
+    if ((rc)); then tail -n 5 "$dir/$label.log"; echo "See $dir/$label.log"
+    else grep -E '^(selected_sif_sha256=|expected_version=|System .* and user build|latest_visible_rpm=|assessment=(source-build|direct-runtime|rpm-build) |\| [a-zA-Z0-9_-]+ \| )' "$dir/$label.log" || :; fi
+}
+
+if [[ $action == login ]]; then
+    [[ $REQUIRE_HOST_FIPS == 1 ]] || die "This site trial requires REQUIRE_HOST_FIPS=1."
+    [[ -s $WORK/installation.sha256 ]] || die "Missing recorded installation. Locate the original WORK before continuing."
+    if [[ $COMPARE_SYSTEM == 1 ]]; then previous_login; fi
+    export PROOF_OPENSSL=${PROOF_OPENSSL:-0} PROOF_GCC=${PROOF_GCC:-0}
+    echo "Using PROOF_OPENSSL=$PROOF_OPENSSL PROOF_GCC=$PROOF_GCC. Site file unchanged."
+    trial=$(mktemp -d "$WORK/finish.XXXXXXXX")
+    profile > "$trial/profile.txt"
+    setup_hashes > "$trial/setup.sha256"
+    printf '%s\n' "$trial" > "$trial/current"
+    mv -T "$trial/current" "$pointer"
+    begin login
+    step storage storage
+    if ((rc != 0)) || ! grep -q '^selected_sif_sha256=' "$dir/storage.log"; then
+        die "No verified SIF selected. Check WORK and the saved proof options. See FINISH.md."
+    fi
+    step assess-login assess login
+    step version version
+    ((rc == 0)) || die "Review the existing installation before continuing."
+    step host host
+    if [[ $PROOF_OPENSSL == 1 ]]; then step linkage linkage; fi
+    step hello hello
+    step packages packages
+    if [[ $COMPARE_SYSTEM == 1 ]]; then
+        step installed-metadata rpm-fips installed
+        step login login
+    else
+        step smoke smoke
+    fi
+    ((rc == 0)) || die "The login workload failed. Use ./finish results to keep the evidence."
+    # The successful login/smoke stage checked the actual CLI and SIF digests.
+    # Pin the very same image and manifests across subsequent allocations.
+    suffix=''
+    if [[ $PROOF_OPENSSL == 1 ]]; then suffix=-openssl; fi
+    if [[ $PROOF_GCC == 1 ]]; then suffix=-openssl-gcc; fi
+    image=${SIF:-$WORK/proof$suffix.sif}
+    sha=$(sed -n 's/^selected_sif_sha256=//p' "$dir/storage.log" | head -n 1)
+    [[ $sha =~ ^[a-f0-9]{64}$ ]] || die "Missing selected image checksum."
+    {
+        printf '%s  %s\n' "$sha" "$image"
+        sha256sum "$WORK/installation.sha256"
+        cat "$WORK/installation.sha256"
+        if [[ $COMPARE_SYSTEM == 1 ]]; then
+            sha256sum "$WORK/system.sha256"
+            cat "$WORK/system.sha256"
+        fi
+        if [[ -z ${SIF:-} ]]; then sha256sum "$WORK/proof$suffix.sha256"; fi
+    } > "$trial/checksums.sha256"
+    matches || die "Inputs changed during login."
+    touch "$trial/ready"
+    echo "Login workload passed. Review other rows separately. Trial $trial"
+    echo "Next use ./finish stage for the optional downloads or ./finish submit for compute."
+    exit 0
+fi
+
+if [[ $action == worker ]]; then trial=$2
+else
+    [[ -f $pointer && ! -L $pointer ]] || die "No active trial in this WORK. Start with ./finish login."
+    trial=$(cat "$pointer")
+fi
+[[ ${trial%/*} == "$WORK" && ${trial##*/} =~ ^finish\.[a-zA-Z0-9]{8}$ && -d $trial && -O $trial && ! -L $trial ]] ||
+    die "Trial path and private WORK do not match."
+echo "Trial $trial"
+if grep -qx 'PROOF_OPENSSL=1' "$trial/profile.txt"; then
+    if grep -qx 'PROOF_GCC=1' "$trial/profile.txt"; then restore_choice proof-openssl-gcc
+    else restore_choice proof-openssl; fi
+fi
+export PROOF_OPENSSL=${PROOF_OPENSSL:-0} PROOF_GCC=${PROOF_GCC:-0}
+if [[ $action == results ]]; then
+    exec bash scripts/results.sh "$trial"
+fi
+[[ -f $trial/ready ]] || die "A passing login is required for this continuation. See ./finish results."
+matches || die "Profile, installation, scripts or SIF changed. Restore the original inputs or start another ./finish login."
+
+case $action in
+    stage)
+        [[ ! -e $trial/submitting ]] || die "Stage inputs before submission."
+        begin stage
+        step wheels fetch --python
+        step bases stage-images
+        echo "Review staged inputs. Missing inputs will be reported without suppressing MPI."
+        exit "$failed" ;;
+    https)
+        begin https
+        step python-online python-online
+        exit "$failed" ;;
+    rpm)
+        begin rpm
+        step rpm rpm
+        if ((rc == 0)); then
+            top=$(sed -n 's/^rpm_workspace=//p' "$dir/rpm.log" | head -n 1)
+            [[ ${top%/*} == "$WORK" && ${top##*/} =~ ^rpm\.[[:alnum:]]+$ ]] || die "Unrecognized RPM workspace."
+            read -r digest package < <(awk '$2 ~ /\/RPMS\/.*\.rpm$/ {print $1,$2}' "$top/packages.sha256")
+            step candidate-metadata rpm-fips "$package" "$digest"
+            step rpm-plan rpm-plan "$package" "$digest"
+        fi
+        exit "$failed" ;;
+    worker)
+        begin "$1"
+        step storage storage
+        ((rc == 0)) || die "Compute storage or SIF failed verification."
+        case $phase in
+            extras)
+                step assess-build assess build
+                step fips fips
+                if [[ $COMPARE_SYSTEM == 1 ]]; then step local test; else step local smoke; fi
+                step tar-data feature
+                if [[ -s $trial/stage/result.tsv ]] && grep -Fxq $'wheels\tPASS' "$trial/stage/result.tsv"; then
+                    if [[ -z ${SIF:-} ]]; then step python-build python-build
+                    else step python python; fi
+                else record python-build UNSTAGED; fi
+                if [[ -s $trial/stage/result.tsv ]] && grep -Fxq $'bases\tPASS' "$trial/stage/result.tsv"; then
+                    step matrix matrix
+                else record matrix UNSTAGED; fi
+                if [[ $COMPARE_SYSTEM == 1 ]] && grep -q '^installed_package=' "$trial/login/installed-metadata.log"; then
+                    step installed-test rpm-test
+                else record installed-test UNTESTED; fi ;;
+            one|two)
+                nodes=1
+                if [[ $phase == two ]]; then nodes=2; fi
+                step assess-compute assess compute
+                if [[ $nodes == 1 ]]; then
+                    if [[ -s $WORK/mpi.sha256 ]]; then
+                        sha256sum -c "$WORK/mpi.sha256" || die "Review existing MPI binary."
+                        record mpi-build REUSED
+                    else
+                        step mpi-build mpi-build
+                        ((rc == 0)) || die "Check the site wrapper or prebuild the MPI proof."
+                    fi
+                    sha256sum "$WORK/mpi.sha256" > "$dir/mpi-pin.log"
+                    cat "$WORK/mpi.sha256" >> "$dir/mpi-pin.log"
+                fi
+                sha256sum -c "$trial/one/mpi-pin.log" || die "MPI binary changed between jobs."
+                if [[ $COMPARE_SYSTEM == 1 ]]; then step "test-$nodes" test "$nodes"
+                else step "mpi-$nodes" mpi "$nodes"; fi
+                if [[ -n ${RESEARCH_SIF:-} && -n ${RESEARCH_SHA256:-} ]]; then
+                    step "research-$nodes" research "$nodes"
+                else record "research-$nodes" UNCONFIGURED; fi ;;
+        esac
+        matches || die "An input changed during the job."
+        echo "$failed" > "$dir/completed"
+        exit "$failed" ;;
+esac
+
+# Slurm assigns the account and partition unless the caller supplies site flags.
+if [[ $action == submit ]]; then
+    mkdir "$trial/submitting" || die "Submission already attempted. Check ./finish results before submitting any more jobs."
+fi
+submit_job() {
+    local role=$1 nodes=$2 minutes=$3 dependency=$4 reply id
+    shift 4
+    local -a args=("$@" --job-name="ap-$role" --nodes="$nodes" --ntasks=2
+        --ntasks-per-node="$((2/nodes))" --cpus-per-task=1 --time="00:$minutes:00"
+        --export=ALL --chdir="$root" --output="$trial/slurm-$role-%j.log")
+    if [[ -n $dependency ]]; then args+=(--dependency="afterok:$dependency" --kill-on-invalid-dep=yes); fi
+    args+=(jobs/finish.slurm "$role" "$trial")
+    if [[ $action == preview ]]; then
+        sbatch --test-only "${args[@]}"
+        return
+    fi
+    reply=$(sbatch --parsable "${args[@]}") || die "Slurm rejected $role. Keep any existing IDs and review ./finish results."
+    id=${reply%%;*}
+    [[ $id =~ ^[0-9]+$ ]] || die "Unexpected response. Check squeue before retrying."
+    printf '%s\t%s\n' "$role" "$id" | tee -a "$trial/jobs.tsv"
+    if [[ $role == one ]]; then parent=$id; fi
+}
+parent=''
+submit_job one 1 20 '' "$@"
+submit_job two 2 20 "$parent" "$@"
+submit_job extras 1 45 '' "$@"
+if [[ $action == preview ]]; then echo "Slurm checked each resource request separately. No jobs submitted."
+else echo "Two nodes depend on a successful one-node job. Extras are independent. Use ./finish results."; fi
