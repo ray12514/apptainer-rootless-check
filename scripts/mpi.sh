@@ -9,7 +9,7 @@ mpi_build() {
 }
 
 mpi_run() {
-    local nodes=$1 output
+    local nodes=$1 output sha
     local -a launcher
     if [[ -n ${MPI_LAUNCHER:-} ]]; then
         # A site wrapper executable can handle more elaborate launch options.
@@ -26,8 +26,8 @@ mpi_run() {
     printf 'Launcher: '; printf '%q ' "${launcher[@]}"; echo
     output=$(mktemp "$WORK/mpi-result.XXXXXXXX")
     # Verify the launcher's output as well as its exit code.
-    local -a task=("$ROOT/check" rank "$nodes")
-    if [[ ${runtime_role:-user} == system ]]; then task+=(system); fi
+    sha=$(image_checksum) || die "Cannot select the launcher's SIF."
+    local -a task=("$ROOT/check" rank "$nodes" "${runtime_role:-user}" "$sha")
     "${launcher[@]}" "${task[@]}" 2>&1 | tee "$output"
     grep -Fq "MPI_RESULT=PASS expected_nodes=$nodes actual_nodes=$nodes " "$output" ||
         die "No successful MPI collective with the requested placement."

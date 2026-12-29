@@ -71,6 +71,26 @@ openssl_config() {
     install -D -m 644 "$real" "$dir$file"
 }
 
+# Rebuild only the SIF's probe. Keep the installed CLI, starter, host probe,
+# Go backend and MPI environment intact. Never relax the crypto checks.
+pack_gcc_probe() (
+    local dir=$1 tmp deps
+    [[ -x /usr/bin/gcc ]] || die "The isolated probe requires the site's /usr/bin/gcc."
+    export CC=/usr/bin/gcc
+    prepare_go
+    check_metadata "$WORK/fips-check"
+    tmp=$(mktemp -d "$WORK/probe-gcc.XXXXXXXX")
+    printf 'image_probe_cc=%s\n' "$CC"
+    probe_fips "$tmp/proof-fips"
+    deps=$(LC_ALL=C ldd "$tmp/proof-fips")
+    printf '%s\n' "$deps"
+    [[ $deps != *libxpmem.so* && $deps != *"not found"* ]] ||
+        die "The GCC probe still has XPMEM or unresolved dependencies. Review the site's linker flags."
+    echo "image_probe_xpmem=absent"
+    sha256sum "$tmp/proof-fips"
+    copy_binary "$tmp/proof-fips" "$dir" /usr/bin/proof-fips
+)
+
 # Red Hat Go can load libcrypto after entering the image. A shell's ldd
 # output alone misses both that library and the dynamically loaded provider.
 pack_openssl() {
@@ -81,7 +101,8 @@ pack_openssl() {
     /usr/bin/openssl version
     copy_binary /usr/bin/openssl "$dir"
     copy_binary "$provider" "$dir"
-    copy_binary "$WORK/fips-check" "$dir" /usr/bin/proof-fips
+    if [[ ${PROOF_GCC:-0} == 1 ]]; then pack_gcc_probe "$dir"
+    else copy_binary "$WORK/fips-check" "$dir" /usr/bin/proof-fips; fi
     [[ -s $dir/lib64/libcrypto.so.3 || -s $dir/usr/lib64/libcrypto.so.3 ]] ||
         die "System OpenSSL did not resolve the expected libcrypto.so.3."
     mkdir -p "$dir/etc/pki/tls/openssl.d"
@@ -112,7 +133,7 @@ populate_rootfs() {
             copy_binary "$cmd" "$dir"
         fi
     done
-    if [[ ${PROOF_OPENSSL:-0} == 1 && ${2:-} != python ]]; then pack_openssl "$dir"; fi
+    if [[ ${PROOF_OPENSSL:-0} == 1 ]]; then pack_openssl "$dir"; fi
     if [[ ${2:-} == python ]]; then pack_python "$dir"; fi
     chmod 1777 "$dir/tmp" "$dir/var/tmp"
     printf 'root:x:0:0:root:/root:/bin/sh\n' > "$dir/etc/passwd"
@@ -133,16 +154,33 @@ make_image() {
     sha256sum "$IMAGE" | tee "$IMAGE_MANIFEST"
 }
 
-verify_image() {
-    [[ $IMAGE == /* && -f $IMAGE ]] || die "Build the proof image or set SIF to an absolute local SIF path."
-    if [[ -z ${SIF:-} ]]; then
-        sha256sum -c "$IMAGE_MANIFEST"
-        cat "$IMAGE_MANIFEST"
-    else
+# The launcher passes this digest as an argument, so a rank that loses
+# exported settings cannot silently run a different, locally valid SIF.
+image_checksum() {
+    local record sha
+    if [[ -n ${SIF:-} ]]; then
         [[ ${SIF_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || die "Set SIF_SHA256 to the trusted image digest."
-        verify "$IMAGE" "$SIF_SHA256"
-        # A standalone preflight has no Apptainer binary yet.
-        if [[ ${stage_name:-} != preflight ]]; then "$APP" sif list "$IMAGE"; fi
+        printf '%s\n' "$SIF_SHA256"
+        return
+    fi
+    [[ -r $IMAGE_MANIFEST ]] || die "Missing $IMAGE_MANIFEST. Check the shared WORK and image selection."
+    record=$(cat "$IMAGE_MANIFEST")
+    sha=${record%% *}
+    [[ $sha =~ ^[0-9a-f]{64}$ && $record == "$sha  $IMAGE" ]] ||
+        die "The saved checksum does not identify $IMAGE. Check the shared WORK path."
+    printf '%s\n' "$sha"
+}
+
+verify_image() {
+    local sha
+    [[ $IMAGE == /* && -f $IMAGE ]] || die "Missing local SIF $IMAGE. Check WORK and image selection."
+    sha=$(image_checksum) || die "Cannot identify the selected SIF."
+    [[ -z ${1:-} || $1 == "$sha" ]] ||
+        die "Rank SIF differs from launcher. Check shared WORK, PROOF_OPENSSL and MPI environment propagation."
+    verify "$IMAGE" "$sha"
+    printf 'selected_sif_sha256=%s\n' "$sha"
+    if [[ -n ${SIF:-} && ${stage_name:-} != preflight && ${stage_name:-} != storage ]]; then
+        "$APP" sif list "$IMAGE"
     fi
 }
 
@@ -162,6 +200,36 @@ configure_exec() {
             cli+=(--config "$scratch/driver.conf") ;;
         *) die "Use OVERLAY_MODE=auto or driver." ;;
     esac
+}
+
+# Trace the dependencies in the actual clean container environment, without
+# forwarding LD_LIBRARY_PATH, binding host libraries or running the probe body.
+linkage_check() {
+    local file deps scratch
+    local -a cli
+    [[ $PROOF_OPENSSL == 1 ]] || die "Use linkage with a kit OpenSSL image."
+    verify_install
+    verify_image
+    for file in "$APP" "$STARTER" "$WORK/fips-check"; do
+        printf 'host_binary=%s\n' "$file"
+        if command -v readelf >/dev/null; then
+            LC_ALL=C readelf -d "$file" | awk '/NEEDED|RPATH|RUNPATH/ {print}'
+        fi
+        LC_ALL=C ldd "$file" | awk '/libxpmem|libXpm|not found/ {print}'
+    done
+    runtime_helpers
+    scratch=$(mktemp -d "$WORK/linkage.XXXXXXXX")
+    configure_exec "$scratch"
+    echo "inside_image_loader=/usr/bin/proof-fips"
+    # shellcheck disable=SC2016
+    deps=$("${cli[@]}" exec --userns --no-home --no-mount cwd --cleanenv --pwd / "$IMAGE" /bin/sh -ec '
+        test "$(cat /proof-image)" = apptainer-rootless-check
+        test -x /usr/bin/proof-fips
+        LC_ALL=C LD_TRACE_LOADED_OBJECTS=1 /usr/bin/proof-fips
+    ') || die "Cannot inspect the in-image probe."
+    printf '%s\n' "$deps"
+    [[ $deps == *"=>"* ]] || die "No in-image loader trace returned."
+    [[ $deps != *"not found"* ]] || die "Unresolved in-image dependency. See START-HERE.md under Cray XPMEM."
 }
 
 # The greeting and the identity check run in the SIF. No writable test bind,
@@ -213,12 +281,12 @@ COW
 container_test() {
     local action=$1 nodes=${2:-0} scratch mark kind=built
     if [[ -n ${SIF:-} ]]; then kind=external; fi
-    if [[ $kind == built && $IMAGE == "$WORK/proof-openssl.sif" ]]; then kind=openssl; fi
+    if [[ $kind == built && ${PROOF_OPENSSL:-0} == 1 ]]; then kind=openssl; fi
     local -a cli=("$APP") opts=(--userns --no-home --no-mount cwd --pwd /)
     printf 'runtime=%s executable=%s\n' "$runtime_role" "$APP"
     if [[ $runtime_role == user ]]; then verify_install; fi
     runtime_checks
-    verify_image
+    verify_image "${3:-}"
     scratch=$(mktemp -d "$WORK/bind.XXXXXXXX")
     configure_exec "$scratch"
     mark=${scratch##*/}

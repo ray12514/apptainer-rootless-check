@@ -14,6 +14,9 @@ export JOBS=2
 
 # EL9 only, for the separate proof-openssl.sif. See START-HERE.md.
 # export PROOF_OPENSSL=1
+# Only for a separate EL9 proof without the Cray XPMEM dependency.
+# Requires PROOF_OPENSSL=1. See START-HERE.md under Cray XPMEM.
+# export PROOF_GCC=1
 
 # Optional user-space overlay driver when the kernel overlay path fails.
 # export OVERLAY_MODE=driver

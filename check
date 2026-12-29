@@ -18,6 +18,8 @@ case ${1:-help} in
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
 ./check host           Check runtime prerequisites only, without compiling
+./check storage        Show filesystem flags and check the selected SIF if present
+./check linkage        Compare host and in-image OpenSSL probe libraries
 ./check preflight      Check build and runtime prerequisites on this host
 ./check version        Compare the private installation with the pinned release
 ./check build          Build Apptainer offline and audit the installation
@@ -34,7 +36,7 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
-    login|hello|fips|version) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
+    login|hello|fips|version|storage|linkage) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
     build) [[ $# == 1 || ( $# == 2 && $2 == --recover ) ]] || die "Usage: ./check build [--recover]" ;;
     seccomp|squashfuse|verify|test|host|preflight|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
@@ -52,19 +54,28 @@ WORK=$(cd "$WORK" && pwd -P)
 PREFIX=$WORK/install
 APP=$PREFIX/bin/apptainer
 STARTER=$PREFIX/libexec/apptainer/bin/starter
-IMAGE=${SIF:-$WORK/proof.sif}
-IMAGE_MANIFEST=$WORK/proof.sha256
 PROOF_OPENSSL=${PROOF_OPENSSL:-0}
 [[ $PROOF_OPENSSL =~ ^[01]$ ]] || die "PROOF_OPENSSL must be 0 or 1."
 export PROOF_OPENSSL
+suffix=
 if [[ $PROOF_OPENSSL == 1 ]]; then
     [[ -z ${SIF:-} ]] || die "Choose either the kit's OpenSSL proof or an external SIF."
-    IMAGE=$WORK/proof-openssl.sif
-    IMAGE_MANIFEST=$WORK/proof-openssl.sha256
+    suffix=-openssl
 fi
+PROOF_GCC=${PROOF_GCC:-0}
+[[ $PROOF_GCC =~ ^[01]$ ]] || die "PROOF_GCC must be 0 or 1."
+if [[ $PROOF_GCC == 1 ]]; then
+    [[ $PROOF_OPENSSL == 1 ]] || die "PROOF_GCC requires PROOF_OPENSSL=1."
+    suffix=-openssl-gcc
+fi
+export PROOF_GCC
+IMAGE=${SIF:-$WORK/proof$suffix.sif}
+IMAGE_MANIFEST=$WORK/proof$suffix.sha256
+PYTHON_IMAGE=${SIF:-$WORK/python$suffix.sif}
+PYTHON_MANIFEST=$WORK/python$suffix.sha256
 if [[ $1 == python* ]]; then
-    IMAGE=${SIF:-$WORK/python.sif}
-    IMAGE_MANIFEST=$WORK/python.sha256
+    IMAGE=$PYTHON_IMAGE
+    IMAGE_MANIFEST=$PYTHON_MANIFEST
 fi
 REQUIRE_HOST_FIPS=${REQUIRE_HOST_FIPS:-1}
 [[ $REQUIRE_HOST_FIPS =~ ^[01]$ ]] || die "REQUIRE_HOST_FIPS must be 0 or 1."
@@ -90,8 +101,17 @@ main() {
     uname -srmo
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
+    case $1 in
+        host|verify|image|python-image|login|test|rank|storage) storage_info ;;
+    esac
+    if [[ $1 == storage ]]; then
+        echo "Storage inventory only. Host policy and execution are untested."
+        if [[ -f $IMAGE || -n ${SIF:-} || -e $IMAGE_MANIFEST ]]; then verify_image
+        else printf 'No image yet at %s\n' "$IMAGE"; fi
+        return
+    fi
     case $stage_name in
-        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|login|smoke)
+        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|linkage|login|smoke)
             prepare_build_tmp ;;
     esac
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
@@ -124,6 +144,7 @@ print(sys.version, ssl.OPENSSL_VERSION)'
             build_checks "$WORK/preflight-check"
             if [[ $1 == verify ]]; then record_system; fi ;;
         hello) hello_check ;;
+        linkage) linkage_check ;;
         login) login_check ;;
         test) compare_runtimes "${2:-0}" ;;
         version) audit_install ;;
@@ -134,12 +155,13 @@ print(sys.version, ssl.OPENSSL_VERSION)'
         smoke) smoke ;;
         mpi-build) mpi_build ;;
         rank)
+            [[ ${4:-} =~ ^[0-9a-f]{64}$ ]] || die "Missing launcher SIF digest."
             if [[ ${3:-user} == system ]]; then
                 check_system
                 runtime_role=system
                 APP=$SYSTEM_BIN
             fi
-            container_test mpi "$2" ;;
+            container_test mpi "$2" "$4" ;;
         mpi) mpi_run "${2:-}" ;;
     esac
 }

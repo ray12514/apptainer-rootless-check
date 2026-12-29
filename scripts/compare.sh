@@ -238,9 +238,12 @@ compare_runtimes() {
     local user_path=$PATH
     if [[ -f $WORK/squashfuse.sha256 ]]; then user_path=$WORK/squashfuse/bin:$PATH; fi
     (runtime_checks)
-    if [[ -z ${SIF:-} && ! -e $IMAGE ]]; then "$ROOT/check" image; fi
+    if [[ -z ${SIF:-} && ! -e $IMAGE ]]; then
+        (( nodes == 0 )) || die "Compute comparison needs the existing $IMAGE. Check shared WORK and PROOF_OPENSSL."
+        "$ROOT/check" image
+    fi
     verify_image
-    if [[ ${RUN_PYTHON:-0} == 1 && -z ${SIF:-} && ! -e $WORK/python.sif ]]; then "$ROOT/check" python-image; fi
+    if [[ ${RUN_PYTHON:-0} == 1 && -z ${SIF:-} && ! -e $PYTHON_IMAGE ]]; then "$ROOT/check" python-image; fi
     if ((nodes)) && [[ ! -s $WORK/mpi.sha256 ]]; then "$ROOT/check" mpi-build; fi
     mkdir -p "$WORK/comparisons"
     comparison=$(mktemp -d "$WORK/comparisons/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
@@ -283,7 +286,7 @@ compare_runtimes() {
     fi
     if [[ -n ${SITE_CASES:-} ]]; then site_cases; fi
     if [[ ${RUN_PYTHON:-0} == 1 ]]; then
-        IMAGE=${SIF:-$WORK/python.sif} IMAGE_MANIFEST=$WORK/python.sha256 pair python container_test python
+        IMAGE=$PYTHON_IMAGE IMAGE_MANIFEST=$PYTHON_MANIFEST pair python container_test python
     fi
     if ((nodes)); then pair "mpi-$nodes" mpi_run "$nodes"; fi
     sha256sum -c "$comparison/images.sha256"

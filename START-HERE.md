@@ -135,7 +135,7 @@ Wait for `PASS image`. The new file is `$WORK/proof-openssl.sif` (normally `work
 ./check hello
 ```
 
-Look **after `hello_stage=exec`** for `openssl_fips_enabled=true` on Red Hat Go, `inside_image_fips_probe=passed`, the cow and `PASS hello`. This runs a shell inside the SIF without the writable bind challenge.
+Look **after `hello_stage=exec`** for `openssl_fips_enabled=true` on Red Hat Go, `inside_image_fips_probe=passed`, the cow and `PASS hello`. This runs a shell inside the SIF without the writable bind challenge. If `/usr/bin/proof-fips` cannot load `libxpmem.so`, go to [Cray XPMEM](#cray-xpmem) before proceeding.
 
 **3. Compare both installations** on the same new SIF.
 
@@ -145,7 +145,85 @@ Look **after `hello_stage=exec`** for `openssl_fips_enabled=true` on Red Hat Go,
 
 Look for `userns-rw-bind | PASS | PASS | MATCH` and `PASS login`. A greeting alone does not establish that the writable bind works. If either step fails, stop and note the first `ERROR` or `FATAL` line and the comparison row if shown. Omit site paths. Keep the host FIPS settings unchanged.
 
-For future shells and jobs, add `export PROOF_OPENSSL=1` to `site.local.sh` if you want to keep using this proof. Use `unset PROOF_OPENSSL` to return to the original image. Never select an external `SIF` and this option together.
+If both passed, [save the image choice](#save-the-image-choice).
+
+## Cray XPMEM
+
+**Use this when `./check hello` reached `hello_stage=exec` and `/usr/bin/proof-fips` reported a missing `libxpmem.so` or `libxpmem.so.0`.** That path is inside the SIF. Keep the site's normal modules loaded. You do not need to install XPMEM or rebuild Apptainer for this test.
+
+**1. Check the original image.** From your existing Git checkout on the EL9 build host, paste this block.
+
+```bash
+git pull --ff-only &&
+source ./site.local.sh &&
+export WORKDIR PROOF_OPENSSL=1 PROOF_GCC=0 &&
+./check linkage
+```
+
+The `host_binary=` sections describe the private Apptainer, starter and host probe. Look **below `inside_image_loader=/usr/bin/proof-fips`**. If you see `libxpmem.so.0 => not found` or another `libxpmem.so` version missing there, `FAIL linkage` confirms the symptom. Continue to step 2. For a different failure, stop and keep that line. `libXpm.so` is a different library.
+
+**2. Make a separate image.** Stay in the same shell. The kit uses the same Go toolchain and crypto checks, with `/usr/bin/gcc` as the C compiler for the new image probe only. The original host probe and images stay intact.
+
+```bash
+export WORKDIR PROOF_OPENSSL=1 PROOF_GCC=1 &&
+./check image
+```
+
+Look for `image_probe_xpmem=absent`, `proof-openssl-gcc.sif` and `PASS image`. If the file already exists from a successful build, set the two options and skip image creation. If the new probe still requires XPMEM, stop and retain the dependency lines. See [Cray library paths](SITE.md#cray-library-paths).
+
+**3. Test the new image.** On a host that permits small containers, run this in the same session.
+
+```bash
+./check linkage && ./check hello && ./check login
+```
+
+Look for `PASS linkage`, `inside_image_fips_probe=passed`, the cow, `PASS hello`, `userns-rw-bind | PASS | PASS | MATCH` and `PASS login`. The commands stop on the first failure. Only save the new choice after the login test passes.
+
+## Save the image choice
+
+**After `PASS login` with an EL9 OpenSSL image**, stay in that shell. This block saves the current choice in the existing private `site.local.sh`, then checks the selected file. It keeps your module lines and other settings. Leave `SIF` unset.
+
+```bash
+if [[ -f site.local.sh && ${PROOF_OPENSSL:-0} == 1 && ${PROOF_GCC:-0} =~ ^[01]$ ]]; then
+    choice="export PROOF_OPENSSL=1 PROOF_GCC=${PROOF_GCC:-0}"
+    if [[ $(tail -n 1 site.local.sh) != "$choice" ]]; then printf '\n%s\n' "$choice" >> site.local.sh; fi
+    source ./site.local.sh && export WORKDIR && ./check storage && ./check report
+fi
+```
+
+Check `selected-sif` and `selected_sif_sha256` against your passing login run. `PROOF_GCC=1` selects `proof-openssl-gcc.sif`. With `PROOF_GCC=0` the file is `proof-openssl.sif`. Keep this checkout and the same absolute `WORK` on shared storage. If you set a custom `WORK`, save that export in `site.local.sh` too. In later Bash sessions run `source ./site.local.sh` before manual checks. Both schedulers source it automatically.
+
+**You can stop here on the login host.** [Continue on compute](#continue-on-compute) when ready. See [temporary storage](SITE.md#temporary-storage) if you saw `nodev`.
+
+## Continue on compute
+
+Keep the existing installation. Skip the `jobs/build.*` scripts and `./check image`. Run the next block **inside an approved interactive compute allocation** in the shared kit directory. This is the broader local comparison without MPI. It uses scratch space and tests building and rebuilding separate small SIFs on that host.
+
+```bash
+source ./site.local.sh &&
+./check storage &&
+./check test
+```
+
+Look for the same `selected_sif_sha256` as login, `MATCH` on `build-sif` and `rebuild-sif`, and `PASS test`. The site Apptainer path and hash must match the reference saved during verification. Keep the two logs for any failed row.
+
+Later, submit **one** command below from the kit directory on your submission host. Add any required account or queue flags. The job uses two MPI ranks on one compute node.
+
+**Slurm**
+
+```bash
+sbatch jobs/one.slurm
+```
+
+**PBS**
+
+```bash
+qsub jobs/one.pbs
+```
+
+After the job finishes, run `./check report`. Wait for `PASS test-1` before [requesting two nodes](README.md#compare-compute-nodes). A scheduler job ID means the job was submitted. Look for `PASS test-2` and two distinct hosts in the MPI output for the cross-node result.
+
+For a site where only the login host has internet, see [staged builds and Python](SITE.md#stage-on-login-and-run-on-compute). On SUSE, start at [step 1](#1-download-the-kit-and-apptainer) in a fresh shell, checkout and `WORK`. Keep both EL9 proof options unset. Run the site checks there before drawing conclusions about portability.
 
 ## Recover an unexpected Apptainer version
 

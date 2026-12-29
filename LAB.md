@@ -2,6 +2,12 @@
 
 **28–29 December 2026** · Debian 12 x86_64 on Docker Desktop's Linux 6.12.76 VM
 
+## Isolated probe linkage
+
+An offline Linux test used a compiler wrapper that added a test-only shared library to a Go 1.26.12 probe. With the module directory visible the original probe passed. Without that directory the loader reported `libproofextra.so => not found`. Using the [separate GCC probe](START-HERE.md#cray-xpmem) removed the dependency. The new probe ran without that directory and reported native FIPS mode enabled and the expected SHA-256 result. The original file hash and compiler setting were unchanged.
+
+This test simulated an extra dependency. It used upstream Go and did not use Cray hardware, a Cray module, Red Hat Go or the site SIF. The on-site loader, greeting and paired login checks are still required.
+
 ## OpenSSL inside the SIF
 
 The [OpenSSL proof](START-HERE.md#test-the-openssl-image) was assembled from an AlmaLinux 9 filesystem with OpenSSL 3.5.5 and its FIPS provider. The embedded probe was compiled with the signed EL9 Red Hat Go 1.26.10 toolchain. The VM lacked a host FIPS flag, so this isolated test required OpenSSL FIPS in the probe process and used the kit's lab-only host setting. The kit does not set a process override on site.

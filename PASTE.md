@@ -61,6 +61,8 @@ case ${1:-help} in
 ./check login          Run one smoke check per runtime on an existing SIF, no MPI
 ./check test [1|2]     Compare both runtimes, optionally with MPI in an allocation
 ./check host           Check runtime prerequisites only, without compiling
+./check storage        Show filesystem flags and check the selected SIF if present
+./check linkage        Compare host and in-image OpenSSL probe libraries
 ./check preflight      Check build and runtime prerequisites on this host
 ./check version        Compare the private installation with the pinned release
 ./check build          Build Apptainer offline and audit the installation
@@ -77,7 +79,7 @@ See README.md for site configuration, FIPS scope and scheduler examples.
 HELP
         exit ;;
     fetch) shift; stage "$@"; exit ;;
-    login|hello|fips|version) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
+    login|hello|fips|version|storage|linkage) [[ $# == 1 ]] || die "Usage: ./check $1" ;;
     build) [[ $# == 1 || ( $# == 2 && $2 == --recover ) ]] || die "Usage: ./check build [--recover]" ;;
     seccomp|squashfuse|verify|test|host|preflight|image|python-image|python|python-online|smoke|mpi-build|mpi|rank|report) ;;
     *) die "Unknown command. See ./check help" ;;
@@ -95,19 +97,28 @@ WORK=$(cd "$WORK" && pwd -P)
 PREFIX=$WORK/install
 APP=$PREFIX/bin/apptainer
 STARTER=$PREFIX/libexec/apptainer/bin/starter
-IMAGE=${SIF:-$WORK/proof.sif}
-IMAGE_MANIFEST=$WORK/proof.sha256
 PROOF_OPENSSL=${PROOF_OPENSSL:-0}
 [[ $PROOF_OPENSSL =~ ^[01]$ ]] || die "PROOF_OPENSSL must be 0 or 1."
 export PROOF_OPENSSL
+suffix=
 if [[ $PROOF_OPENSSL == 1 ]]; then
     [[ -z ${SIF:-} ]] || die "Choose either the kit's OpenSSL proof or an external SIF."
-    IMAGE=$WORK/proof-openssl.sif
-    IMAGE_MANIFEST=$WORK/proof-openssl.sha256
+    suffix=-openssl
 fi
+PROOF_GCC=${PROOF_GCC:-0}
+[[ $PROOF_GCC =~ ^[01]$ ]] || die "PROOF_GCC must be 0 or 1."
+if [[ $PROOF_GCC == 1 ]]; then
+    [[ $PROOF_OPENSSL == 1 ]] || die "PROOF_GCC requires PROOF_OPENSSL=1."
+    suffix=-openssl-gcc
+fi
+export PROOF_GCC
+IMAGE=${SIF:-$WORK/proof$suffix.sif}
+IMAGE_MANIFEST=$WORK/proof$suffix.sha256
+PYTHON_IMAGE=${SIF:-$WORK/python$suffix.sif}
+PYTHON_MANIFEST=$WORK/python$suffix.sha256
 if [[ $1 == python* ]]; then
-    IMAGE=${SIF:-$WORK/python.sif}
-    IMAGE_MANIFEST=$WORK/python.sha256
+    IMAGE=$PYTHON_IMAGE
+    IMAGE_MANIFEST=$PYTHON_MANIFEST
 fi
 REQUIRE_HOST_FIPS=${REQUIRE_HOST_FIPS:-1}
 [[ $REQUIRE_HOST_FIPS =~ ^[01]$ ]] || die "REQUIRE_HOST_FIPS must be 0 or 1."
@@ -133,8 +144,17 @@ main() {
     uname -srmo
     grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release || :
     grep -E '^(CapEff|NoNewPrivs):' /proc/self/status || :
+    case $1 in
+        host|verify|image|python-image|login|test|rank|storage) storage_info ;;
+    esac
+    if [[ $1 == storage ]]; then
+        echo "Storage inventory only. Host policy and execution are untested."
+        if [[ -f $IMAGE || -n ${SIF:-} || -e $IMAGE_MANIFEST ]]; then verify_image
+        else printf 'No image yet at %s\n' "$IMAGE"; fi
+        return
+    fi
     case $stage_name in
-        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|login|smoke)
+        seccomp|squashfuse|fips|preflight|verify|build|mpi-build|image|python-image|test|hello|linkage|login|smoke)
             prepare_build_tmp ;;
     esac
     if [[ $1 == preflight || $1 == verify || $1 == host ]]; then inventory; fi
@@ -167,6 +187,7 @@ print(sys.version, ssl.OPENSSL_VERSION)'
             build_checks "$WORK/preflight-check"
             if [[ $1 == verify ]]; then record_system; fi ;;
         hello) hello_check ;;
+        linkage) linkage_check ;;
         login) login_check ;;
         test) compare_runtimes "${2:-0}" ;;
         version) audit_install ;;
@@ -177,12 +198,13 @@ print(sys.version, ssl.OPENSSL_VERSION)'
         smoke) smoke ;;
         mpi-build) mpi_build ;;
         rank)
+            [[ ${4:-} =~ ^[0-9a-f]{64}$ ]] || die "Missing launcher SIF digest."
             if [[ ${3:-user} == system ]]; then
                 check_system
                 runtime_role=system
                 APP=$SYSTEM_BIN
             fi
-            container_test mpi "$2" ;;
+            container_test mpi "$2" "$4" ;;
         mpi) mpi_run "${2:-}" ;;
     esac
 }
@@ -223,6 +245,9 @@ export JOBS=2
 
 # EL9 only, for the separate proof-openssl.sif. See START-HERE.md.
 # export PROOF_OPENSSL=1
+# Only for a separate EL9 proof without the Cray XPMEM dependency.
+# Requires PROOF_OPENSSL=1. See START-HERE.md under Cray XPMEM.
+# export PROOF_GCC=1
 
 # Optional user-space overlay driver when the kernel overlay path fails.
 # export OVERLAY_MODE=driver
@@ -325,12 +350,33 @@ cat > 'scripts/build.sh' <<'END_FILE'
 # shellcheck shell=bash
 # On login hosts the site may mount /tmp noexec. Keep compiler scratch
 # separate from WORK, which contains the existing installation and evidence.
-prepare_build_tmp() {
-    local base=${BUILD_TMPDIR:-}
-    if [[ -z $base ]]; then
-        [[ -z ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]] || return 0
-        base=${WORKDIR:-}
+build_tmp_parent() {
+    if [[ -n ${BUILD_TMPDIR:-} ]]; then printf '%s\n' "$BUILD_TMPDIR"
+    elif [[ -z ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]]; then printf '%s\n' "${WORKDIR:-}"
     fi
+}
+
+# Use VFS flags only. Filesystem-specific options can contain site details.
+mount_info() {
+    local role=$1 path=$2 flags
+    flags=$(findmnt -n -o FSTYPE,VFS-OPTIONS -T "$path" 2>/dev/null) || flags=unknown
+    printf 'storage role=%s path=%s mount=%s\n' "$role" "$path" "$flags"
+}
+
+storage_info() {
+    local base
+    base=$(build_tmp_parent)
+    mount_info kit "$ROOT"
+    mount_info work "$WORK"
+    mount_info system-tmp /tmp
+    mount_info build-scratch "${base:-${TMPDIR:-/tmp}}"
+    mount_info image-scratch "${base:-${APPTAINER_TMPDIR:-${TMPDIR:-/tmp}}}"
+    if [[ -f $IMAGE ]]; then mount_info selected-sif "$IMAGE"; fi
+}
+
+prepare_build_tmp() {
+    local base
+    base=$(build_tmp_parent)
     [[ -n $base ]] || return 0
     [[ $base =~ ^/[a-zA-Z0-9_./+-]+$ && -d $base && -w $base && -x $base ]] ||
         die "Choose an existing writable absolute WORKDIR or BUILD_TMPDIR without spaces. Got $base"
@@ -709,6 +755,26 @@ openssl_config() {
     install -D -m 644 "$real" "$dir$file"
 }
 
+# Rebuild only the SIF's probe. Keep the installed CLI, starter, host probe,
+# Go backend and MPI environment intact. Never relax the crypto checks.
+pack_gcc_probe() (
+    local dir=$1 tmp deps
+    [[ -x /usr/bin/gcc ]] || die "The isolated probe requires the site's /usr/bin/gcc."
+    export CC=/usr/bin/gcc
+    prepare_go
+    check_metadata "$WORK/fips-check"
+    tmp=$(mktemp -d "$WORK/probe-gcc.XXXXXXXX")
+    printf 'image_probe_cc=%s\n' "$CC"
+    probe_fips "$tmp/proof-fips"
+    deps=$(LC_ALL=C ldd "$tmp/proof-fips")
+    printf '%s\n' "$deps"
+    [[ $deps != *libxpmem.so* && $deps != *"not found"* ]] ||
+        die "The GCC probe still has XPMEM or unresolved dependencies. Review the site's linker flags."
+    echo "image_probe_xpmem=absent"
+    sha256sum "$tmp/proof-fips"
+    copy_binary "$tmp/proof-fips" "$dir" /usr/bin/proof-fips
+)
+
 # Red Hat Go can load libcrypto after entering the image. A shell's ldd
 # output alone misses both that library and the dynamically loaded provider.
 pack_openssl() {
@@ -719,7 +785,8 @@ pack_openssl() {
     /usr/bin/openssl version
     copy_binary /usr/bin/openssl "$dir"
     copy_binary "$provider" "$dir"
-    copy_binary "$WORK/fips-check" "$dir" /usr/bin/proof-fips
+    if [[ ${PROOF_GCC:-0} == 1 ]]; then pack_gcc_probe "$dir"
+    else copy_binary "$WORK/fips-check" "$dir" /usr/bin/proof-fips; fi
     [[ -s $dir/lib64/libcrypto.so.3 || -s $dir/usr/lib64/libcrypto.so.3 ]] ||
         die "System OpenSSL did not resolve the expected libcrypto.so.3."
     mkdir -p "$dir/etc/pki/tls/openssl.d"
@@ -750,7 +817,7 @@ populate_rootfs() {
             copy_binary "$cmd" "$dir"
         fi
     done
-    if [[ ${PROOF_OPENSSL:-0} == 1 && ${2:-} != python ]]; then pack_openssl "$dir"; fi
+    if [[ ${PROOF_OPENSSL:-0} == 1 ]]; then pack_openssl "$dir"; fi
     if [[ ${2:-} == python ]]; then pack_python "$dir"; fi
     chmod 1777 "$dir/tmp" "$dir/var/tmp"
     printf 'root:x:0:0:root:/root:/bin/sh\n' > "$dir/etc/passwd"
@@ -771,16 +838,33 @@ make_image() {
     sha256sum "$IMAGE" | tee "$IMAGE_MANIFEST"
 }
 
-verify_image() {
-    [[ $IMAGE == /* && -f $IMAGE ]] || die "Build the proof image or set SIF to an absolute local SIF path."
-    if [[ -z ${SIF:-} ]]; then
-        sha256sum -c "$IMAGE_MANIFEST"
-        cat "$IMAGE_MANIFEST"
-    else
+# The launcher passes this digest as an argument, so a rank that loses
+# exported settings cannot silently run a different, locally valid SIF.
+image_checksum() {
+    local record sha
+    if [[ -n ${SIF:-} ]]; then
         [[ ${SIF_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || die "Set SIF_SHA256 to the trusted image digest."
-        verify "$IMAGE" "$SIF_SHA256"
-        # A standalone preflight has no Apptainer binary yet.
-        if [[ ${stage_name:-} != preflight ]]; then "$APP" sif list "$IMAGE"; fi
+        printf '%s\n' "$SIF_SHA256"
+        return
+    fi
+    [[ -r $IMAGE_MANIFEST ]] || die "Missing $IMAGE_MANIFEST. Check the shared WORK and image selection."
+    record=$(cat "$IMAGE_MANIFEST")
+    sha=${record%% *}
+    [[ $sha =~ ^[0-9a-f]{64}$ && $record == "$sha  $IMAGE" ]] ||
+        die "The saved checksum does not identify $IMAGE. Check the shared WORK path."
+    printf '%s\n' "$sha"
+}
+
+verify_image() {
+    local sha
+    [[ $IMAGE == /* && -f $IMAGE ]] || die "Missing local SIF $IMAGE. Check WORK and image selection."
+    sha=$(image_checksum) || die "Cannot identify the selected SIF."
+    [[ -z ${1:-} || $1 == "$sha" ]] ||
+        die "Rank SIF differs from launcher. Check shared WORK, PROOF_OPENSSL and MPI environment propagation."
+    verify "$IMAGE" "$sha"
+    printf 'selected_sif_sha256=%s\n' "$sha"
+    if [[ -n ${SIF:-} && ${stage_name:-} != preflight && ${stage_name:-} != storage ]]; then
+        "$APP" sif list "$IMAGE"
     fi
 }
 
@@ -800,6 +884,36 @@ configure_exec() {
             cli+=(--config "$scratch/driver.conf") ;;
         *) die "Use OVERLAY_MODE=auto or driver." ;;
     esac
+}
+
+# Trace the dependencies in the actual clean container environment, without
+# forwarding LD_LIBRARY_PATH, binding host libraries or running the probe body.
+linkage_check() {
+    local file deps scratch
+    local -a cli
+    [[ $PROOF_OPENSSL == 1 ]] || die "Use linkage with a kit OpenSSL image."
+    verify_install
+    verify_image
+    for file in "$APP" "$STARTER" "$WORK/fips-check"; do
+        printf 'host_binary=%s\n' "$file"
+        if command -v readelf >/dev/null; then
+            LC_ALL=C readelf -d "$file" | awk '/NEEDED|RPATH|RUNPATH/ {print}'
+        fi
+        LC_ALL=C ldd "$file" | awk '/libxpmem|libXpm|not found/ {print}'
+    done
+    runtime_helpers
+    scratch=$(mktemp -d "$WORK/linkage.XXXXXXXX")
+    configure_exec "$scratch"
+    echo "inside_image_loader=/usr/bin/proof-fips"
+    # shellcheck disable=SC2016
+    deps=$("${cli[@]}" exec --userns --no-home --no-mount cwd --cleanenv --pwd / "$IMAGE" /bin/sh -ec '
+        test "$(cat /proof-image)" = apptainer-rootless-check
+        test -x /usr/bin/proof-fips
+        LC_ALL=C LD_TRACE_LOADED_OBJECTS=1 /usr/bin/proof-fips
+    ') || die "Cannot inspect the in-image probe."
+    printf '%s\n' "$deps"
+    [[ $deps == *"=>"* ]] || die "No in-image loader trace returned."
+    [[ $deps != *"not found"* ]] || die "Unresolved in-image dependency. See START-HERE.md under Cray XPMEM."
 }
 
 # The greeting and the identity check run in the SIF. No writable test bind,
@@ -851,12 +965,12 @@ COW
 container_test() {
     local action=$1 nodes=${2:-0} scratch mark kind=built
     if [[ -n ${SIF:-} ]]; then kind=external; fi
-    if [[ $kind == built && $IMAGE == "$WORK/proof-openssl.sif" ]]; then kind=openssl; fi
+    if [[ $kind == built && ${PROOF_OPENSSL:-0} == 1 ]]; then kind=openssl; fi
     local -a cli=("$APP") opts=(--userns --no-home --no-mount cwd --pwd /)
     printf 'runtime=%s executable=%s\n' "$runtime_role" "$APP"
     if [[ $runtime_role == user ]]; then verify_install; fi
     runtime_checks
-    verify_image
+    verify_image "${3:-}"
     scratch=$(mktemp -d "$WORK/bind.XXXXXXXX")
     configure_exec "$scratch"
     mark=${scratch##*/}
@@ -983,7 +1097,7 @@ mpi_build() {
 }
 
 mpi_run() {
-    local nodes=$1 output
+    local nodes=$1 output sha
     local -a launcher
     if [[ -n ${MPI_LAUNCHER:-} ]]; then
         # A site wrapper executable can handle more elaborate launch options.
@@ -1000,8 +1114,8 @@ mpi_run() {
     printf 'Launcher: '; printf '%q ' "${launcher[@]}"; echo
     output=$(mktemp "$WORK/mpi-result.XXXXXXXX")
     # Verify the launcher's output as well as its exit code.
-    local -a task=("$ROOT/check" rank "$nodes")
-    if [[ ${runtime_role:-user} == system ]]; then task+=(system); fi
+    sha=$(image_checksum) || die "Cannot select the launcher's SIF."
+    local -a task=("$ROOT/check" rank "$nodes" "${runtime_role:-user}" "$sha")
     "${launcher[@]}" "${task[@]}" 2>&1 | tee "$output"
     grep -Fq "MPI_RESULT=PASS expected_nodes=$nodes actual_nodes=$nodes " "$output" ||
         die "No successful MPI collective with the requested placement."
@@ -1250,9 +1364,12 @@ compare_runtimes() {
     local user_path=$PATH
     if [[ -f $WORK/squashfuse.sha256 ]]; then user_path=$WORK/squashfuse/bin:$PATH; fi
     (runtime_checks)
-    if [[ -z ${SIF:-} && ! -e $IMAGE ]]; then "$ROOT/check" image; fi
+    if [[ -z ${SIF:-} && ! -e $IMAGE ]]; then
+        (( nodes == 0 )) || die "Compute comparison needs the existing $IMAGE. Check shared WORK and PROOF_OPENSSL."
+        "$ROOT/check" image
+    fi
     verify_image
-    if [[ ${RUN_PYTHON:-0} == 1 && -z ${SIF:-} && ! -e $WORK/python.sif ]]; then "$ROOT/check" python-image; fi
+    if [[ ${RUN_PYTHON:-0} == 1 && -z ${SIF:-} && ! -e $PYTHON_IMAGE ]]; then "$ROOT/check" python-image; fi
     if ((nodes)) && [[ ! -s $WORK/mpi.sha256 ]]; then "$ROOT/check" mpi-build; fi
     mkdir -p "$WORK/comparisons"
     comparison=$(mktemp -d "$WORK/comparisons/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
@@ -1295,7 +1412,7 @@ compare_runtimes() {
     fi
     if [[ -n ${SITE_CASES:-} ]]; then site_cases; fi
     if [[ ${RUN_PYTHON:-0} == 1 ]]; then
-        IMAGE=${SIF:-$WORK/python.sif} IMAGE_MANIFEST=$WORK/python.sha256 pair python container_test python
+        IMAGE=$PYTHON_IMAGE IMAGE_MANIFEST=$PYTHON_MANIFEST pair python container_test python
     fi
     if ((nodes)); then pair "mpi-$nodes" mpi_run "$nodes"; fi
     sha256sum -c "$comparison/images.sha256"
@@ -1338,12 +1455,15 @@ for f in "${files[@]}"; do
     awk '
         NR==1 { first=$0 }
         /^host_fips=/ && !flag { flag=$0 }
+        /^selected_sif_sha256=/ && !image { image=$0 }
+        /^SIF SHA-256 / && !image { image="selected_sif_sha256=" $3 }
         /^MPI_RESULT=/ { mpi=$0 }
         /^Comparison summary / { summary=$0 }
         END {
             split(first, f, " ")
             result=(($1=="PASS" || $1=="FAIL") && ("stage=" $2) == f[1]) ? $1 : "INCOMPLETE"
             print result, first, flag
+            if (image) print "  " image
             if (mpi) print "  " mpi
             if (summary) print "  " summary
         }
@@ -1680,16 +1800,16 @@ fi
 END_FILE
 sha256sum -c <<'END_HASHES'
 4aab248eb6f748a93d1ee83a140f82559ab8025bd9b43cf3d391cbcd205670bc  .gitignore
-db640a10595a33d367d2ff8905f64d2b3f1de755b396a78bf48c2e35f651ba11  check
-2b98e247c15ddd8910d1440a122d28e8ba8085d1f4c2f1220ca7e9a58d844d35  site.example.sh
+34654261317c6b94d731b087a362c01e2583c6e6b1e40c6b8f8677a6f74f51c5  check
+a58db156f47a014338080a6a51ef6e961e68b8857458e2fb21027e5ebd505f3b  site.example.sh
 41d4d775f3e4d4443d6b2b51eb04abaa23d715f3d85dd7bed2f33cf2572c57d5  site-cases.example
 b0fe86028c8a92a5969fb2776bd5f1504b57edf7f0cd81fdee782d1cf2f07be8  scripts/release.sh
-50768ea060b333b2146bb7e815864bf081a5c7d9df2a79569efe06cbce44d20f  scripts/build.sh
-3ecbe26dc381bf1b219731ee77fca0b047e921efebb61c4aeaf5adc94bb0679e  scripts/runtime.sh
+2a562d4bf0387c471a16fd58000a10d53fd0e54814301ce3802563cc7018bd89  scripts/build.sh
+0faf374b1c18eb9f7670bcbcdad45d4d373cc7072066b93eb4fa983c9a5b2a28  scripts/runtime.sh
 69478823f206fe263fb956afc64dd38f1cb4d150278e999c84041b2374d2c5ca  scripts/python.sh
-ac56cfcbf961bf59d0629d2be89a1c4b3045bf181da2c389d53effc1e7fb9c9d  scripts/mpi.sh
-3ddd29c9f11f640d92084fcaf13691620a2400c43907df7b6ab5281cc21daa8e  scripts/compare.sh
-312788c577b07def9277fa5b35bba04932ec6e7ebbcb180555d741ed90a48194  scripts/report.sh
+0b736d8199be0fb6ba0e28abc0faf9748296f775fd6fa179dafba403e70b1d36  scripts/mpi.sh
+5ec37b6a6587fbe081e4d48478f52188dbe199b51b24be14a1401aef6d785b64  scripts/compare.sh
+0f63bafbf72bfb80b36b748ffeb0360c6074b254437940c69e4ad0d1c0834d53  scripts/report.sh
 cd870e5ba68966f2094ff1df7f989b6b1236ca9ee03779838b58d614bcf9bde0  src/fips.go
 22094967d020e0a1e6d8488389aa74a9d50350fb82831ca5f164635ba317123e  src/fips_redhat.go
 1f4ba500d8037fb7e7d228b44c600929d551a9a0d52f629f4abe0f4549837d6c  src/mpi.c

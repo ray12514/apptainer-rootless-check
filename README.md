@@ -12,6 +12,8 @@ When you see `Verified`, **[continue at step 2](START-HERE.md#2-load-your-site-e
 
 If `./check login` reports `the required OpenSSL backend is unavailable`, [make a second SIF locally and run a cow greeting](START-HERE.md#test-the-openssl-image). Keep the original image and installed binaries.
 
+If `/usr/bin/proof-fips` cannot load `libxpmem.so.0`, use [START-HERE.md → Cray XPMEM](START-HERE.md#cray-xpmem). After a successful EL9 login test, [save the image choice for compute jobs](START-HERE.md#save-the-image-choice).
+
 If you see `Unexpected Apptainer version` after installation, [inspect the private executable and recover a Git version mismatch](START-HERE.md#recover-an-unexpected-apptainer-version) from the same checkout.
 
 If you see `Permission denied` under `/tmp`, [build with WORKDIR](START-HERE.md#build-with-workdir) from the same checkout.
@@ -41,6 +43,8 @@ If verification stops at `go_fips_enabled=false module=v1.0.0`, [check the Go FI
 | `./check build` | Builds from vendored sources with `--without-suid` under `$WORK/install`. Checks ownership, set-ID bits, absence of starter-suid, file capabilities if getcap is available, and Go metadata on the CLI and starter. |
 | `./check version` | Checks the private executable's ownership, privilege bits and prefix. Prints the expected, configured and reported versions. A mismatch fails the audit. |
 | `./check image` | Builds a new local SIF offline. Skip this step when supplying a trusted SIF and digest. |
+| `./check storage` | Shows mount flags for the working and temporary filesystems. Checks the selected image digest when present. No execution or FIPS test. |
+| `./check linkage` | Lists host dependencies and checks the dynamic loader inside a kit OpenSSL SIF. |
 | `./check hello` | Runs a cow greeting and checks your UID inside the existing SIF with your private installation. The optional OpenSSL image also runs the compiled Go probe inside the container. |
 | `./check login` | Uses the existing SIF for one smoke test per runtime. Verifies the UID, user and mount namespaces and a writable bind. No builds or scheduler calls. |
 | `./check test` | Runs the full local comparison. Creates a small local SIF if needed, inventories features, saves separate logs and explains the result. |
@@ -81,7 +85,7 @@ Submit from the kit root. Add your site's project, partition or queue flags. Wai
 | Slurm | `sbatch jobs/build.slurm` | `sbatch jobs/one.slurm` | `sbatch jobs/two.slurm` |
 | PBS Pro / OpenPBS | `qsub jobs/build.pbs` | `qsub jobs/one.pbs` | `qsub jobs/two.pbs` |
 
-The one- and two-node jobs run `./check test 1` or `./check test 2`. These commands also work in matching interactive allocations. Load the same MPI environment in each. Run `./check mpi-build` ahead of time if compute nodes lack the compiler. Otherwise the first compute test builds the program once.
+The one- and two-node jobs run `./check test 1` or `./check test 2`. These commands also work in matching interactive allocations. Prepare the primary image beforehand. Both jobs require the existing file, and every rank must verify the same SIF digest as the launcher. Compare `selected_sif_sha256` in `./check report` with the passing login result. Load the same MPI environment in each. Run `./check mpi-build` ahead of time if compute nodes lack the compiler. Otherwise the first compute test builds the program once.
 
 The host launcher runs the same [MPI program](src/mpi.c) with the system runtime and the user build in successive job steps. Each rank verifies the image, identity, namespace and bind. Two connected ranks must exchange values and reduce to 3. The test checks distinct hostnames against the requested count. Compare the names in the MPI logs with scheduler accounting. Ordinary shell checks run on the batch host. Each MPI rank tests its own compute host.
 

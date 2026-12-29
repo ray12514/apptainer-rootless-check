@@ -8,6 +8,7 @@ source scripts/release.sh
 source scripts/build.sh
 source scripts/mpi.sh
 source scripts/python.sh
+source scripts/runtime.sh
 WORK=$(mktemp -d)
 trap 'rm -rf -- "$WORK"' EXIT
 expect_failure() {
@@ -22,7 +23,37 @@ expect_failure ./check version extra
 expect_failure ./check hello extra
 expect_failure env PROOF_OPENSSL=1 SIF=/external.sif ./check hello
 expect_failure env PROOF_OPENSSL=bad ./check image
+expect_failure env PROOF_OPENSSL=0 PROOF_GCC=1 ./check image
+expect_failure ./check storage extra
 bash tests/version.sh
+test_shared_storage() {
+    local WORKDIR TMPDIR APPTAINER_TMPDIR IMAGE IMAGE_MANIFEST expected
+    local SIF='' BUILD_TMPDIR='' SLURM_JOB_ID='' PBS_JOBID=''
+    WORKDIR=$WORK/login
+    TMPDIR=$WORK/node
+    APPTAINER_TMPDIR=$WORK/apptainer
+    IMAGE=$WORK/proof-openssl-gcc.sif
+    IMAGE_MANIFEST=$WORK/proof-openssl-gcc.sha256
+    echo first > "$IMAGE"
+    expected=$(digest "$IMAGE")
+    printf '%s  %s\n' "$expected" "$IMAGE" > "$IMAGE_MANIFEST"
+    verify_image "$expected" | grep -Fx "selected_sif_sha256=$expected"
+    if (verify_image "$(digest "$IMAGE_MANIFEST")") >/dev/null 2>&1; then die "Rank mismatch accepted"; fi
+    echo changed > "$IMAGE"
+    if (verify_image) >/dev/null 2>&1; then die "Modified image accepted"; fi
+    IMAGE=$WORK/different.sif
+    if (image_checksum) >/dev/null 2>&1; then die "Misdirected manifest accepted"; fi
+    findmnt() { echo "test rw,nodev"; }
+    storage_info > "$WORK/mounts"
+    grep -Fq "role=image-scratch path=$WORKDIR mount=test rw,nodev" "$WORK/mounts"
+    SLURM_JOB_ID=42 storage_info > "$WORK/mounts"
+    grep -Fq "role=build-scratch path=$TMPDIR " "$WORK/mounts"
+    grep -Fq "role=image-scratch path=$APPTAINER_TMPDIR " "$WORK/mounts"
+    PBS_JOBID=42 BUILD_TMPDIR=$WORK storage_info > "$WORK/mounts"
+    grep -Fq "role=image-scratch path=$WORK " "$WORK/mounts"
+    unset -f findmnt
+}
+test_shared_storage
 (
     source scripts/runtime.sh
     IMAGE=$WORK/proof-openssl.sif
@@ -53,6 +84,23 @@ bash tests/version.sh
     if (mock_status=1 hello_check) >/dev/null 2>&1; then die "Failed runtime accepted"; fi
     if (omit_probe=1 hello_check) >/dev/null 2>&1; then die "Missing provider check accepted"; fi
     if (APP=true hello_check) >/dev/null 2>&1; then die "Missing greeting accepted"; fi
+    # The loader diagnosis must distinguish a resolved library on the host
+    # from an unresolved dependency inside the clean SIF.
+    # shellcheck disable=SC2329
+    mock_loader() {
+        [[ $* == *"--cleanenv --pwd / $IMAGE /bin/sh"* && $* == *"LD_TRACE_LOADED_OBJECTS=1 /usr/bin/proof-fips"* ]] ||
+            die "Wrong linkage command"
+        echo 'libc.so.6 => /lib64/libc.so.6'
+        if [[ ${missing_lib:-0} == 1 ]]; then echo 'libxpmem.so.0 => not found'; fi
+    }
+    APP=mock_loader
+    STARTER=mock_starter
+    readelf() { echo 'NEEDED libxpmem.so.0'; }
+    ldd() { echo 'libxpmem.so.0 => /site/libxpmem.so.0'; }
+    linkage_check > "$WORK/resolved"
+    if (missing_lib=1 linkage_check) > "$WORK/missing-lib" 2>&1; then die "Missing in-image XPMEM accepted"; fi
+    grep -Fxq 'libxpmem.so.0 => not found' "$WORK/missing-lib"
+    grep -Fq 'Unresolved in-image dependency' "$WORK/missing-lib"
 )
 # Login scratch is private and per invocation. It must never replace WORK,
 # delete surrounding files, or leak into subsequent scheduler commands.
@@ -161,6 +209,9 @@ EOF
 
 # Mock scheduler front ends only. The actual two-rank check runs in integration.sh.
 unset SLURM_JOB_ID PBS_JOBID MPI_LAUNCHER SRUN_MPI
+SIF=$WORK/launch.sif
+echo launch > "$SIF"
+SIF_SHA256=$(digest "$SIF")
 touch "$WORK/mpi.sha256"
 mock_result() {
     echo "MPI_RESULT=PASS expected_nodes=$1 actual_nodes=$1 hosts=mock sum=3"
@@ -169,15 +220,15 @@ mock_result() {
 }
 srun() {
     case "$*" in
-        "--kill-on-bad-exit=1 -N 2 -n 2 --ntasks-per-node=1 --mpi=pmix $ROOT/check rank 2") mock_result 2 ;;
-        "--kill-on-bad-exit=1 -N 1 -n 2 --ntasks-per-node=2 $ROOT/check rank 1 system") mock_result 1 ;;
+        "--kill-on-bad-exit=1 -N 2 -n 2 --ntasks-per-node=1 --mpi=pmix $ROOT/check rank 2 user $SIF_SHA256") mock_result 2 ;;
+        "--kill-on-bad-exit=1 -N 1 -n 2 --ntasks-per-node=2 $ROOT/check rank 1 system $SIF_SHA256") mock_result 1 ;;
         *) return 2 ;;
     esac
 }
 mpiexec() {
     case "$*" in
-        "-n 2 $ROOT/check rank 1") mock_result 1 ;;
-        "-n 2 $ROOT/check rank 2 system") mock_result 2 ;;
+        "-n 2 $ROOT/check rank 1 user $SIF_SHA256") mock_result 1 ;;
+        "-n 2 $ROOT/check rank 2 system $SIF_SHA256") mock_result 2 ;;
         *) return 2 ;;
     esac
 }
@@ -190,7 +241,10 @@ mkdir "$WORK/logs"
 printf 'stage=smoke\nPASS smoke\n' > "$WORK/logs/1"
 printf 'stage=mpi-2\nPASS rank-2\nmore output\n' > "$WORK/logs/2"
 printf 'stage=build\nFAIL build (exit 1)\n' > "$WORK/logs/3"
+printf 'stage=login\nSIF SHA-256 %s\nPASS login\n' "$SIF_SHA256" > "$WORK/logs/4"
+printf 'stage=test-1\nselected_sif_sha256=%s\nPASS test-1\n' "$SIF_SHA256" > "$WORK/logs/5"
 bash scripts/report.sh "$WORK" > "$WORK/report"
+[[ $(grep -Fc "selected_sif_sha256=$SIF_SHA256" "$WORK/report") == 2 ]]
 grep -q '^PASS stage=smoke' "$WORK/report"
 grep -q '^INCOMPLETE stage=mpi-2' "$WORK/report"
 grep -q '^FAIL stage=build' "$WORK/report"

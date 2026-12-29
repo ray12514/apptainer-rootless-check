@@ -1,12 +1,33 @@
 # shellcheck shell=bash
 # On login hosts the site may mount /tmp noexec. Keep compiler scratch
 # separate from WORK, which contains the existing installation and evidence.
-prepare_build_tmp() {
-    local base=${BUILD_TMPDIR:-}
-    if [[ -z $base ]]; then
-        [[ -z ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]] || return 0
-        base=${WORKDIR:-}
+build_tmp_parent() {
+    if [[ -n ${BUILD_TMPDIR:-} ]]; then printf '%s\n' "$BUILD_TMPDIR"
+    elif [[ -z ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]]; then printf '%s\n' "${WORKDIR:-}"
     fi
+}
+
+# Use VFS flags only. Filesystem-specific options can contain site details.
+mount_info() {
+    local role=$1 path=$2 flags
+    flags=$(findmnt -n -o FSTYPE,VFS-OPTIONS -T "$path" 2>/dev/null) || flags=unknown
+    printf 'storage role=%s path=%s mount=%s\n' "$role" "$path" "$flags"
+}
+
+storage_info() {
+    local base
+    base=$(build_tmp_parent)
+    mount_info kit "$ROOT"
+    mount_info work "$WORK"
+    mount_info system-tmp /tmp
+    mount_info build-scratch "${base:-${TMPDIR:-/tmp}}"
+    mount_info image-scratch "${base:-${APPTAINER_TMPDIR:-${TMPDIR:-/tmp}}}"
+    if [[ -f $IMAGE ]]; then mount_info selected-sif "$IMAGE"; fi
+}
+
+prepare_build_tmp() {
+    local base
+    base=$(build_tmp_parent)
     [[ -n $base ]] || return 0
     [[ $base =~ ^/[a-zA-Z0-9_./+-]+$ && -d $base && -w $base && -x $base ]] ||
         die "Choose an existing writable absolute WORKDIR or BUILD_TMPDIR without spaces. Got $base"

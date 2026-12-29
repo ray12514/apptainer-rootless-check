@@ -42,7 +42,15 @@ The host probe can pass while startup inside a minimal SIF fails. [Red Hat Go](h
 
 The [OpenSSL image procedure](START-HERE.md#test-the-openssl-image) uses `PROOF_OPENSSL=1` to select a separate SIF and checksum. It targets EL9 with `/usr/bin/openssl`, `/lib64/libcrypto.so.3` and `/usr/lib64/ossl-modules/fips.so`. It adds the OpenSSL CLI and dependencies, the provider, available integrity and system FIPS markers, selected public OpenSSL and crypto-policy configuration, and the installation's verified Go probe. It checks RPM file digests for packaged OpenSSL configuration outside the named crypto-policy paths. It does not copy the TLS private directory or CA stores. A locally modified configuration may require site review. Keep the proof private and rebuild in a fresh workspace after relevant system updates.
 
-Both `hello` and the login workload execute the probe inside the new SIF. On Red Hat Go, look for the OpenSSL backend and SHA-256 provider followed by `inside_image_fips_probe=passed`. The earlier output in the log describes the host probe. These checks do not certify the image, reproduce all site provisioning or establish FIPS approval for other applications. This option leaves the separate Python image unchanged.
+Both `hello` and the login workload execute the probe inside the new SIF. On Red Hat Go, look for the OpenSSL backend and SHA-256 provider followed by `inside_image_fips_probe=passed`. The earlier output in the log describes the host probe. These checks do not certify the image, reproduce all site provisioning or establish FIPS approval for other applications. The optional Python fixture uses its own matching variant and manifest.
+
+## Cray library paths
+
+The host executes `$WORK/fips-check` before `hello_stage=exec`. The shell inside the SIF runs `/usr/bin/proof-fips` after that marker. Host modules can help the host linker locate a library. [Apptainer handles `LD_LIBRARY_PATH` separately](https://apptainer.org/docs/user/main/environment_and_metadata.html) and the greeting requests a clean environment. A library copied to a module directory can be outside the container loader's search path even if it is present.
+
+Use [Cray XPMEM](START-HERE.md#cray-xpmem) for the exact commands. `./check linkage` prints direct dependencies and search paths with `readelf` when available. Host `ldd` can also show indirect dependencies. The [glibc loader trace](https://man7.org/linux/man-pages/man8/ld.so.8.html) inside the SIF reports resolution of startup dependencies. The separate `hello` command actually runs the probe, including dynamic initialization of OpenSSL.
+
+On some Cray systems a compiler wrapper can add XPMEM at link time. The EL9 option `PROOF_GCC=1` sets [cgo's C compiler](https://pkg.go.dev/cmd/cgo) to `/usr/bin/gcc` only while compiling the image probe. It verifies the original probe metadata, checks and runs the new probe, and rejects unresolved libraries or a remaining `libxpmem.so` dependency. It preserves the installed binaries and their dependencies. If those also need XPMEM, keep the matching module available on each host. To test independence of the **whole installation**, use a fresh checkout and `WORK`, set `export CC=/usr/bin/gcc` before verification and the build where site policy permits, and examine those binaries again. Leave the MPI compiler configured for the site. [Cray MPI can have separate XPMEM requirements](https://docs.archer2.ac.uk/user-guide/containers/).
 
 ## Release version in a Git checkout
 
@@ -57,6 +65,28 @@ On a login host, an exported `WORKDIR` selects the parent for temporary build fi
 Verification, the FIPS check, compilations, image creation, hello, login, smoke and the local build comparison create a private `apptainer-tmp.XXXXXXXX` folder under the selected parent. The kit executes a test binary there, then uses that directory for `TMPDIR`, `GOTMPDIR`, `APPTAINER_TMPDIR`, `PROOT_TMP_DIR`, `TMP` and `TEMP` inside that command. It removes the directory when empty. If a tool leaves files behind, the log identifies their directory for review.
 
 With no `WORKDIR` or inside a Slurm or PBS allocation, the kit preserves the existing temporary directory settings. To explicitly select an existing executable parent for builds on any host, set `BUILD_TMPDIR` in `site.local.sh`. Prefer node-local storage for image assembly where available. Some shared filesystems limit overlay or ownership operations. The [installation guide](https://apptainer.org/docs/admin/main/installation.html) covers these limits.
+
+Run `./check storage` from the same kit on each host. Compare `work`, `build-scratch` and `image-scratch`. If `findmnt` cannot report the mount flags the output says `unknown`. The kit records these lines in the build-image, login and compute comparison logs. A storage check alone cannot establish that execution works.
+
+[Apptainer 1.6.1 warns about `nodev` and stops on `noexec`](https://github.com/apptainer/apptainer/blob/v1.6.1/internal/pkg/build/build.go#L162-L179) on the temporary build mount. [Linux `nodev`](https://man7.org/linux/man-pages/man8/mount.8.html) disables device special files on that filesystem. Ordinary SIF files and Python source files are regular files. The account name in a work path has no special meaning for this flag. `noexec` can block helpers and [executable mappings](https://man7.org/linux/man-pages/man2/mmap.2.html) of native Python extensions. A missing shared library requires a separate loader check. Keep a passing image and the original evidence. Prefer permitted, executable node-local scratch for more demanding builds, especially on NFS, Lustre, GPFS or PanFS.
+
+## Stage on login and run on compute
+
+Keep the kit, `dist/` and private `WORK` on shared executable storage at the same absolute paths. Keep temporary builds on suitable scratch for each host. For a fresh site, follow [START-HERE.md](START-HERE.md) through the download and configuration steps on the connected host. Fetch optional sources there, such as `./check fetch --seccomp` if headers are missing. In an approved allocation, load the same site settings, run `./check seccomp` if needed, then verify, build and create the image. If you already built Apptainer, [resume with the existing installation](START-HERE.md#continue-on-compute).
+
+**Optional Python test.** On the connected login host, from the shared checkout, stage the pinned pip and idna wheels.
+
+```bash
+source ./site.local.sh && ./check fetch --python
+```
+
+On an approved build or compute host with compatible CPython 3.10+ and the same Go toolchain if using `PROOF_GCC=1`, make the separate Python image once and run the offline installation.
+
+```bash
+source ./site.local.sh && ./check python-image && ./check python
+```
+
+If the matching image exists, skip `./check python-image`. The kit selects `python.sif`, `python-openssl.sif` or `python-openssl-gcc.sif` to match the proof settings. Run `./check python` again on any compatible host with the shared files. It checks the [public CA bundle](#system-or-dod-ca-certificates), installs a pure Python wheel in a fresh bind directory and imports it. Native extensions, other packages and network access need their own tests. Enable `export RUN_PYTHON=1` in `site.local.sh` when ready to include Python in the paired comparisons. For an external SIF supply Python inside it and skip the image creation step.
 
 ## Images and filesystems
 
