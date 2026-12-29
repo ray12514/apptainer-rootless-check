@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 ROOT=$(pwd -P)
 die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
 usage() {
-    echo "Usage: ./try-rpm [standalone] epel9 [absolute-input-directory] | local /path/to/package.rpm trusted-sha256 | report"
+    echo "Usage: ./try-rpm [standalone] epel9 [absolute-input-directory] | local /path/to/package.rpm trusted-sha256 | summary | report"
     echo "Read RPM-DISCOVERY.md. Omit standalone to reuse a paired trial. No system installation or jobs."
 }
 standalone=0
@@ -17,7 +17,7 @@ case $mode in
     help|--help|-h) usage; exit ;;
     epel9) [[ $# == 1 || ( $# == 2 && $2 == /* ) ]] || die "Use epel9 or epel9 /input/directory." ;;
     local) [[ $# == 3 && $2 == /*.rpm && $3 =~ ^[0-9a-f]{64}$ ]] || die "Supply an absolute RPM path and trusted SHA-256." ;;
-    report) [[ $# == 1 ]] || die "Unexpected arguments." ;;
+    report|summary) [[ $# == 1 ]] || die "Unexpected arguments." ;;
     *) usage >&2; exit 2 ;;
 esac
 [[ $(uname -s) == Linux && $UID == "$EUID" && $UID != 0 ]] || die "Use an ordinary Linux account."
@@ -26,7 +26,7 @@ set -euo pipefail
 umask 077
 export LC_ALL=C GOTOOLCHAIN=local GOWORK=off GOPROXY=off
 WORK=${WORK:-$ROOT/work}
-if [[ $standalone == 1 && $mode != report && $WORK == /* && ! -e $WORK ]]; then mkdir -p "$WORK"; fi
+if [[ $standalone == 1 && $mode != report && $mode != summary && $WORK == /* && ! -e $WORK ]]; then mkdir -p "$WORK"; fi
 [[ $WORK == /* && -d $WORK && -O $WORK ]] || die "Locate the WORK used for ./finish login."
 WORK=$(cd "$WORK" && pwd -P)
 [[ $WORK =~ ^/[a-zA-Z0-9_./+-]+$ && $(stat -c %a "$WORK") =~ ^[02]?700$ ]] || die "Expected a private WORK."
@@ -48,13 +48,16 @@ render() {
     if [[ $mode == report ]]; then cat "$attempt/site-record.md"
     else sed -n '/^## Independent RPM observation/,$p' "$attempt/site-record.md"; fi
 }
-if [[ $mode == report ]]; then
+if [[ $mode == report || $mode == summary ]]; then
     [[ -f $pointer && ! -L $pointer ]] || die "No RPM attempt in this trial."
     name=$(<"$pointer")
     [[ $name =~ ^rpm-discovery\.[a-zA-Z0-9]{8}$ ]] || die "Unexpected attempt name."
     attempt=$trial/$name
     [[ -d $attempt && -O $attempt && ! -L $attempt ]] || die "Missing attempt."
     (cd "$attempt" && sha256sum --quiet -c evidence.sha256)
+    if [[ $mode == summary ]]; then
+        exec python3 -I -S discovery/record.py "$WORK" "$trial" "$attempt" --summary
+    fi
     render
     exit
 fi

@@ -131,6 +131,31 @@ with TemporaryDirectory() as tmp:
     assert "Required OpenSSL backend unavailable" in text and "Overlay selection affected" in text
     assert "FUSE device probe failed" not in text
     assert "Reported discovery outcome  REVIEW" in text
+    sample = dict(data, system_version="1.5.3", private_version="1.6.1", cli_version="1.6.1-1.el9",
+                  system_plain="PASS", private_plain="FAIL", candidate_plain="PASS",
+                  candidate_plain_driver="UNTESTED", metadata="PASS", host_fips="1")
+    put(attempt / "findings.tsv", "".join(k + "\t" + v + "\n" for k, v in sample.items()))
+    put(attempt / "metadata.log", "rpm_profile=redhat-native-auto component=cli\n"
+        "rpm_profile=redhat-native-auto component=starter\n")
+    error = "FIPS mode is enabled but the required OpenSSL backend is unavailable\n"
+    put(attempt / "private_plain.log", "selected_sif_sha256=" + PLAIN + "\noverlay_mode=auto\n" + error)
+
+    def summary():
+        return subprocess.check_output([sys.executable, "-I", "-S", str(SCRIPT), str(work), str(trial),
+                                        str(attempt), "--summary"], universal_newlines=True)
+
+    brief = summary()
+    assert "Comparison REVIEW" in brief and "extracted RPM passed both" in brief
+    assert "| Original plain proof | PASS | FAIL | PASS | UNTESTED |" in brief
+    assert "Private plain run" in brief and "No shell UID" in brief and "automatic host detection" in brief
+    assert "front" not in brief and "1001" not in brief and PLAIN not in brief and str(work) not in brief
+    assert (attempt / "site-record.md").read_text(encoding="utf-8") == text
+    put(attempt / "private_plain.log", error + "selected_sif_sha256=" + PLAIN + "\noverlay_mode=auto\n")
+    assert "failure stage is uncertain" in summary()
+    put(attempt / "metadata.log", "rpm_profile=redhat-native-auto component=cli\n")
+    assert "automatic host detection" not in summary()
+    put(attempt / "findings.tsv", "".join(k + "\t" + v + "\n" for k, v in dict(sample, plain_sha256=SIF).items()))
+    assert "extracted RPM passed both" not in summary() and "Private plain run" not in summary()
     for key, bad in (("unchanged", "FAIL"), ("outcome", "BLOCKED")):
         altered = dict(data)
         altered[key] = bad

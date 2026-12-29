@@ -78,6 +78,7 @@ run_fixture() {
 }
 run_fixture deny 1
 grep -Fxq $'policy\tFAIL' "$run/findings.tsv"
+./try-rpm summary | grep -F 'Comparison blocked.'
 run_fixture wrong-digest 1 "$(printf '%064d' 0)"
 grep -Fxq $'acquire\tFAIL' "$run/findings.tsv"
 run_fixture unsigned 1
@@ -86,13 +87,16 @@ test ! -e "$run/prefix"
 run_fixture partial 1
 grep -Fq '| Original plain proof | PASS | PASS | FAIL | PASS |' "$run/site-record.md"
 grep -Fxq $'outcome\tREVIEW' "$run/findings.tsv"
+./try-rpm summary | grep -F '| Original plain proof | PASS | PASS | FAIL | PASS |'
 run_fixture clean 0
+./try-rpm summary | grep -F 'extracted RPM passed both images'
 grep -Fq '| Pinned OpenSSL | PASS | PASS | PASS | UNTESTED |' "$run/site-record.md"
 grep -Fq '| Original plain proof | PASS | PASS | PASS | UNTESTED |' "$run/site-record.md"
 grep -Fxq $'metadata\tREVIEW' "$run/findings.tsv"
 ./try-rpm report > /dev/null
 echo changed >> "$run/findings.tsv"
 if ./try-rpm report > /dev/null 2>&1; then exit 1; fi
+if ./try-rpm summary > /dev/null 2>&1; then exit 1; fi
 echo changed >> "$SYSTEM_APPTAINER"
 run_fixture changed 1
 grep -Fxq $'pins\tFAIL' "$run/findings.tsv"
@@ -100,6 +104,7 @@ export WORK=$scratch/empty
 unset SYSTEM_APPTAINER
 ./try-rpm standalone local "$scratch/fixture.rpm" "$hash" > "$scratch/first"
 ./try-rpm standalone report > "$scratch/second"
+./try-rpm standalone summary | grep -F '| Pinned plain | UNTESTED | UNTESTED | PASS | UNTESTED |'
 grep -Fq '| Pinned plain | UNTESTED | UNTESTED | PASS | UNTESTED |' "$scratch/second"
 test ! -e "$WORK/finish.current" && test ! -e "$WORK/install"
 echo "PASS synthetic discovery, failure isolation, pins and report refresh"

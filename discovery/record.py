@@ -278,8 +278,19 @@ def discovery_rows(work, f, uid, image_name, primary, system_hash, private_hash)
     if f.get("candidate_cli_sha256") or f.get("candidate_starter_sha256"):
         lines.extend(["- Candidate CLI SHA-256  " + show(f.get("candidate_cli_sha256")),
                       "- Candidate starter SHA-256  " + show(f.get("candidate_starter_sha256"))])
-    lines.extend(["", "| Image | Site | Private | Candidate default | Candidate FUSE retry |",
-                  "| --- | --- | --- | --- | --- |"])
+    lines.append("")
+    lines.extend(image_table(work, f, uid, image_name, primary, system_hash, private_hash))
+    lines.extend(["", "Only a failed candidate launch triggers a private FUSE overlay retry. "
+                  "The default result stands even when that diagnostic succeeds."])
+    if f.get("plain_sha256"):
+        lines.extend(["", "Plain proof SHA-256  " + show(f.get("plain_sha256"))])
+    lines.extend(["", "Reported discovery outcome  " + show(f.get("outcome")) + " · " + show(f.get("detail"))])
+    return lines
+
+
+def image_table(work, f, uid, image_name, primary, system_hash, private_hash, checked=None):
+    lines = ["| Image | Site | Private | Candidate default | Candidate FUSE retry |",
+             "| --- | --- | --- | --- | --- |"]
     plain = ""
     if f.get("standalone") != "1":
         plain = get(read(work / "proof.sha256"), "^(" + SHA + ")  " + re.escape(str(work / "proof.sif")) + "$")
@@ -306,16 +317,59 @@ def discovery_rows(work, f, uid, image_name, primary, system_hash, private_hash)
                 elif retry and f.get("candidate_" + key) != "FAIL":
                     value = "CHECK RETRY"
             values.append(show(value))
+            if checked is not None:
+                checked[role + "_" + key + retry] = value
         lines.append("| " + " | ".join([label] + values) + " |")
-    lines.extend(["", "Only a failed candidate launch triggers a private FUSE overlay retry. "
-                  "The default result stands even when that diagnostic succeeds."])
-    if f.get("plain_sha256"):
-        lines.extend(["", "Plain proof SHA-256  " + show(f.get("plain_sha256"))])
-    lines.extend(["", "Reported discovery outcome  " + show(f.get("outcome")) + " · " + show(f.get("detail"))])
     return lines
 
 
-def record(work, trial, attempt):
+def summary(attempt, work, f, uid, image_name, primary, system_hash, private_hash):
+    # Use only the saved attempt, with the same identity checks as the long
+    # report. Do not emit raw paths, hostnames, UIDs, hashes or log excerpts.
+    checked = {}
+    table = image_table(work, f, uid, image_name, primary, system_hash, private_hash, checked)
+    lines = ["Comparison {}   Host FIPS flag {}   RPM signature {}   Build metadata {}   Unchanged {}".format(
+        *(show(f.get(k)) for k in ("outcome", "host_fips", "signature", "metadata", "unchanged")))]
+    versions = []
+    for title, version, compiler in (("Site", "system_version", "system_go"),
+                                     ("Private", "private_version", "private_go"),
+                                     ("Candidate", "cli_version", "cli_go")):
+        if f.get(version):
+            app = get(f[version], r"^([0-9]+\.[0-9]+\.[0-9]+)", "unknown")
+            go = get(f.get(compiler, ""), r"^go([0-9]+\.[0-9]+(?:\.[0-9]+)?)", "unknown")
+            versions.append("{} {} (Go {})".format(title, app, go))
+    if versions:
+        lines.append("   ".join(versions))
+    lines.extend(table)
+    if f.get("outcome") == "BLOCKED":
+        lines.append("Comparison blocked. See the saved site record for the failed prerequisite.")
+    if checked.get("candidate_launch") == checked.get("candidate_plain") == "PASS":
+        lines.append("The extracted RPM passed both images with its default configuration.")
+    if f.get("metadata") == "PASS":
+        profiles = re.findall(r"^rpm_profile=([\w-]+) component=(cli|starter)$", read(attempt / "metadata.log"), re.M)
+        if profiles == [("redhat-native-auto", "cli"), ("redhat-native-auto", "starter")]:
+            lines.append("RPM CLI and starter were built for native Go FIPS with automatic host detection.")
+    for role, label in (("system", "Site"), ("private", "Private"), ("candidate", "Candidate")):
+        if checked.get(role + "_plain") != "FAIL":
+            continue
+        log = read(attempt / (role + "_plain.log"))
+        error = log.lower().find("required openssl backend is unavailable")
+        if error < 0:
+            continue
+        before = log[:error]
+        stage = "The failure stage is uncertain."
+        pin = "selected_sif_sha256=" + f["plain_sha256"]
+        if pin in before.splitlines() and re.search(r"^overlay_mode=", before.split(pin, 1)[1], re.M):
+            if re.search(r"^inside_uid=", before, re.M):
+                stage = "The container shell had reported its UID."
+            else:
+                stage = "The image was verified. No shell UID was recorded before the error."
+        lines.append(label + " plain run required an unavailable OpenSSL backend. " + stage)
+    lines.append("Scope covers local launch checks. Managed installation and FIPS approval remain open.")
+    return "\n".join(lines)
+
+
+def record(work, trial, attempt, brief=False):
     standalone = trial == work
     if (not work.is_absolute() or attempt.parent != trial or
             (not standalone and (trial.parent != work or not re.fullmatch(r"finish\.[a-zA-Z0-9]{8}", trial.name))) or
@@ -331,6 +385,8 @@ def record(work, trial, attempt):
         if f.get("standalone") != "1":
             raise ValueError("expected an RPM-only run")
         primary = get(read(attempt / "proof.sha256"), "^(" + SHA + ")  " + re.escape(str(attempt / "proof.sif")) + "$")
+        if brief:
+            return summary(attempt, work, f, str(os.getuid()), "plain", primary, "", "")
         lines = ["# Private RPM-only test", "", "## Independent RPM observation", "",
                  "Started {} · plain SIF creation {} · SIF SHA-256 {}".format(
                      show(f.get("start_utc")), show(f.get("assembly")), primary or UNKNOWN),
@@ -356,6 +412,12 @@ def record(work, trial, attempt):
         primary = ""
     install = pinned(work, checks, "installation")
     system = pinned(work, checks, "system") if paired else ""
+    private_hash = get(install, "^(" + SHA + ")  .*/install/bin/apptainer$")
+    system_hash = get(system, "^(" + SHA + ")  /")
+    image_name = "external" if profile.get("SIF") else (
+        "OpenSSL" if profile.get("PROOF_OPENSSL") == "1" else "plain")
+    if brief:
+        return summary(attempt, work, f, uid, image_name, primary, system_hash, private_hash)
     pins = {"installation_sha256": digest(install), "compare_system": profile["COMPARE_SYSTEM"]}
     if paired:
         pins["reference_sha256"] = digest(system)
@@ -369,10 +431,6 @@ def record(work, trial, attempt):
     assess = logs.get(("login", "assess-login"), "")
     audit = logs.get(("login", "version"), "")
     paired_login = logs.get(("login", "login"), "")
-    private_hash = get(install, "^(" + SHA + ")  .*/install/bin/apptainer$")
-    system_hash = get(system, "^(" + SHA + ")  /")
-    image_name = "external" if profile.get("SIF") else (
-        "OpenSSL" if profile.get("PROOF_OPENSSL") == "1" else "plain")
     active = "matched" if system_hash and get(installed, r"^package_cli=installed .* reference_pin=matched sha256=(" +
                                              SHA + r")$") == system_hash else "unconfirmed"
     ref_path = get(system, "^" + SHA + "  (/.+)$")
@@ -465,9 +523,14 @@ def save_record(attempt, lines):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    if len(sys.argv) != 4:
-        sys.exit("Usage: record.py WORK TRIAL ATTEMPT")
+    brief = sys.argv[4:] == ["--summary"]
+    if len(sys.argv) != 4 and not brief:
+        sys.exit("Usage: record.py WORK TRIAL ATTEMPT [--summary]")
     try:
-        print("Private site record", record(*map(Path, sys.argv[1:])))
+        result = record(*map(Path, sys.argv[1:4]), brief=brief)
+        if brief:
+            print(result)
+        else:
+            print("Private site record", result)
     except (OSError, ValueError) as exc:
-        sys.exit("Cannot save site record. {}".format(exc))
+        sys.exit("Cannot generate site record. {}".format(exc))

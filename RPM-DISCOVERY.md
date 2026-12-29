@@ -18,7 +18,22 @@ export WORKDIR &&
 - **Pinned** is the same SIF by SHA-256. For the kit's OpenSSL fixture the challenge also runs `/usr/bin/proof-fips` inside the image. **Original plain proof** uses the retained `work/proof.sif` only if its own saved digest matches. The plain image runs the shell challenge without that extra probe. Missing or changed controls stay untested.
 - Each launch checks unchanged nonzero UID, new user and mount namespaces, and a read/write bind round trip. A failed candidate launch gets a separate **FUSE retry** using a temporary configuration. A retry never replaces a failed default. `UNTESTED` in the retry column is expected when the default passed.
 
-To redisplay the complete private report, including the earlier phases, run this from the same checkout. It performs no downloads or launches.
+## Read the short result
+
+**Already ran the RPM comparison?** With no jobs using this checkout, paste this block in the original directory. Git updates the kit. The summary verifies the saved evidence and reads the last attempt without launching containers, changing site settings or rewriting the report. No need to repeat the RPM test. For an RPM-only run use `./try-rpm standalone summary`.
+
+```bash
+git pull --ff-only &&
+./try-rpm summary
+```
+
+Read **Candidate default** separately from **Comparison**. If the candidate passed both rows and `Private` failed the plain image, `REVIEW` preserves the private failure. The signed RPM cleared both launch checks. The installation and security decisions remain separate. A missing `zypper` is immaterial for the direct EPEL test.
+
+For a plain-image OpenSSL error, the summary checks whether the selected image digest and overlay setting appeared before the error and whether the container shell had reported its UID. The plain test never invokes the image's `proof-fips` helper. The private runtime also has a host-side check before launch. These markers narrow the failing stage without identifying the exact process.
+
+Compare the embedded Go builds. The [older Red Hat OpenSSL backend](https://developers.redhat.com/articles/2025/01/23/fips-mode-red-hat-go-toolset) needs compatible runtime libraries. The [Red Hat Go 1.27 toolchain](https://github.com/golang-fips/go/blob/dda0e0e2dfc2e6dac07c7111c0bba833704da73f/README.md#L15-L33) supports native Go FIPS with automatic host detection. The short result identifies that configuration only when both the candidate CLI and starter passed the corresponding metadata checks. Different behavior at the same Apptainer version warrants comparing toolchains, packaging and configuration. Actual provider use requires separate evidence.
+
+To refresh the complete private report, including the earlier phases, run this from the same checkout. It performs no downloads or launches.
 
 ```bash
 ./try-rpm report
