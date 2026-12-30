@@ -14,32 +14,68 @@ The kit uses no sudo and changes no system packages. Use **one alias per real sy
 
 Use an ordinary account on the Linux login host. Start outside an allocation, in a project directory shared with compute nodes. Keep the preloaded environment. You need Bash, Python 3.6+, executable private storage and permission to run small checks here. No existing Apptainer installation is required for the source build.
 
-**Existing checkout** — from the kit directory, paste this once. It starts a fresh trial and preserves older installations and reports in the trial history. **By default it requests two batch jobs** with two tasks each, up to ten minutes per job. Use the preview or login-only command below to avoid submissions.
+### Build the common image on one system
+
+**On the first system only**, paste this in the existing kit directory. Keep the alias you already use for that system. This starts a fresh three-way comparison and preserves previous trials. It picks a verified non-setuid builder, makes one Python and MPICH SIF from pinned inputs and tests it under every eligible runtime. You do not need a base SIF or a definition file.
+
+**The default run requests two batch jobs** with two tasks each, up to ten minutes per job. The first uses one node and the second uses two. The login-only alternative below lets you defer both jobs.
 
 ```bash
 git pull --ff-only &&
 export WORKDIR &&
-./fleet auto site01
+./fleet auto site01 --build-image
 ```
 
-**New system** — change `site02` to a new alias. No settings file is required for defaults.
+<details>
+<summary>Build and test on the login host now, submit later</summary>
+
+Use this block in place of the default run.
+
+```bash
+git pull --ff-only &&
+export WORKDIR &&
+./fleet auto site01 --build-image --login-only
+```
+
+When ready, submit the saved trial without repeating the build.
+
+```bash
+export WORKDIR &&
+./fleet auto site01 --resume
+```
+
+</details>
+
+**Keep the printed `export COMMON_SHA256=...` line.** The output is `dist/common/portable.sif`. Transfer the **entire `dist/common/` directory** through trusted internal storage, including the checksum, input list and two offline Python test wheels. If your sites share files, copy the directory from that storage. Otherwise use your normal file transfer service. The kit does not send your image or results to GitHub.
+
+### Use the same image on every other system
+
+Get the same kit revision on each Linux host. For a new checkout use the following block.
 
 ```bash
 git clone https://github.com/ray12514/apptainer-rootless-check.git &&
 cd apptainer-rootless-check &&
-export WORKDIR &&
-./fleet auto site02
+mkdir -p dist
 ```
+
+Place the transferred directory at `dist/common/` in this checkout. Paste the original `export COMMON_SHA256=...` line to check against the build site's digest independently of the transferred file. Use a different alias for this system. Append `--login-only` to the last line to defer both jobs.
+
+```bash
+export WORKDIR &&
+./fleet auto site02 --use-image
+```
+
+`--use-image` never builds the application. Missing or changed inputs stop the run. `--build-image` also checks and reuses an existing bundle. It never replaces it. Keep a separate checkout for another image version. Without `COMMON_SHA256`, the kit trusts the transferred sidecar as the source of the expected digest. Keep `RESEARCH_SIF` and `RESEARCH_SHA256` unset for these two commands. The host comparison still builds Apptainer itself on each machine.
 
 | Command from the kit directory | What happens |
 | --- | --- |
 | `./fleet auto site01 --plan` | Detect OS, scheduler, compiler, Linux headers, Go, libseccomp metadata, scratch and FIPS status. Runs small local probes. No downloads, Apptainer build or submission. |
 | `./fleet auto site01 --login-only` | Start a new comparison, stage inputs and prepare the Python and MPI tests. Stop before submitting jobs. |
-| `./fleet auto site01` | Do the same, then submit one node and two nodes. Returns after submission. The second job waits for the first to finish, even if one test failed. |
+| `./fleet auto site01` | Test local controls or a separately configured SIF. Use the explicit image flags above for the shared bundle. The second job waits for the first to finish, even if one test failed. |
 | `./fleet status site01` | Show the latest saved stages and refresh local reports. This reads files. Use the scheduler to check a job that has no completion record. |
 | `./fleet auto site01 --resume` | Use the last automatic comparison and submit only missing jobs after a login-only run or a corrected scheduler rejection. It does not rebuild or repeat accepted jobs. |
 
-**After the jobs**, [collect results across systems](#collect-results-across-systems). Open **`fleet-results/SUMMARY.md`** for the conclusions and **`fleet-results/REPORT.md`** for the underlying evidence. Each worker refreshes these files and leaves private logs in the printed evidence directory. A partial run can return a nonzero exit even when jobs were submitted. Check status before starting another run. Keep the kit and workload settings unchanged until both jobs finish.
+**After the jobs**, [collect results across systems](#collect-results-across-systems). Open **`fleet-results/REPORT.html`** locally for the overview and supporting evidence. Use your browser's Print command to save a PDF. Each worker refreshes the reports and leaves private logs in the printed evidence directory. A partial run can return a nonzero exit even when jobs were submitted. Check status before starting another run. Keep the kit and workload settings unchanged until both jobs finish.
 
 ### What the automatic run handles
 
@@ -193,6 +229,7 @@ Retry one site with `./fleet gather --pull site02`. The collector runs a small r
 
 | Private output | What to look for |
 | --- | --- |
+| `fleet-results/REPORT.html` | Printable overview, site-by-site results and detailed evidence. Open offline in a browser. No web server or external assets needed. |
 | `fleet-results/SUMMARY.md` | Latest login comparison per alias, which packages ran without a rebuild, where results diverged and how many systems demonstrated the same application image. |
 | `fleet-results/REPORT.md` | Every trial, OS, host FIPS flag, prerequisites, package and source identities, embedded Go and crypto profiles, image hashes, original failures, rebuilds, application attempts and collection status. |
 
@@ -210,7 +247,11 @@ The system column stays independent. A plain control built separately on each si
 
 ## Run one application image across sites
 
-**Build once, transfer the finished SIF, then run the identical file everywhere.** The small login proof lacks Python and MPI. Use a trusted application SIF with CPython 3.10+, SSL, and `mpi4py` available to `python3 -I` with a compatible MPI runtime. Use the same kit revision for the application tests at all sites. Keep the kit, work directory, selected executable and SIF at paths accessible from the allocated nodes.
+**[Build once](#build-the-common-image-on-one-system), transfer the finished SIF, then run the identical file everywhere.** The small login proof tests shell startup separately. Keep the kit, work directory, selected executable and SIF at paths accessible from the allocated nodes. The common image and the login proof have different hashes and purposes.
+
+The [automatic recipe](discovery/common.sh) targets Linux x86_64. It stages [CPython 3.11.18](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215), [MPICH 4.1.3](https://pypi.org/project/mpich/4.1.3/) and [mpi4py 4.1.2](https://pypi.org/project/mpi4py/4.1.2/) with SHA-256 checks. It installs the wheels offline, checks their versions and packages a directory using the build host's shell and system libraries. It tries the verified private build first, then the RPM or system runtime if the previous role is unavailable. This needs executable scratch, a compatible C library and `mksquashfs`. It uses no fakeroot or container registry. See `common.log` in the evidence directory for assembly errors. For an offline **builder**, stage the five files listed in `common_inputs` in `dist/` plus the normal [offline inputs](#use-an-internal-copy). Receiving sites need only the bundle for the application.
+
+The interpreter ships its own OpenSSL. Binding the site's public certificates tests trust separately from Apptainer's Go provider. The interpreter and MPICH use separate prefixes so compatible [site MPI libraries](https://mpi4py.readthedocs.io/en/stable/install.html#hpe-cray-os) can take priority. The bundled MPI alone does not guarantee a working Slurm or PBS launch, Cray ABI compatibility or use of the high-speed network. Inspect `MPI_LIBRARY` and `MPI_MAPPED` in each rank log and compare both placements. Supply site binds if needed below.
 
 <details>
 <summary>Optional one-time offline build from a local MPICH base</summary>
@@ -229,7 +270,7 @@ Keep that digest in the internal image record. Distribute the final SIF through 
 
 </details>
 
-**On each site**, first complete the login comparison. In the kit directory create a private `portable.local.sh` once. Replace these two values. Leave the existing login settings and proof images in place.
+**Only for a custom SIF or the manual `./fleet app` commands**, first complete the login comparison. For a custom image use CPython 3.10+, SSL and `mpi4py` importable by `python3 -I`. Set both values in a private `portable.local.sh`. Skip this block for automatic bundle runs.
 
 ```bash
 umask 077

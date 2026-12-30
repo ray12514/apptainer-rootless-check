@@ -42,6 +42,18 @@ fleet_dispatch() {
     fi
     [[ -z ${SLURM_JOB_ID:-}${PBS_JOBID:-} ]] || die "Run auto on the login host outside an allocation."
     option=${3:-}
+    image_action=''
+    if [[ $option == --build-image || $option == --use-image ]]; then
+        image_action=$option
+        option=${4:-}
+        [[ -z ${RESEARCH_SIF:-}${RESEARCH_SHA256:-} ]] ||
+            die "Choose the common bundle or custom RESEARCH_SIF settings, not both."
+        export COMMON_SHA256
+        if [[ $image_action == --use-image || -e $ROOT/dist/common || -L $ROOT/dist/common ]]; then
+            # Reject incomplete transfers before a fresh baseline or submission.
+            ( source discovery/common.sh; common_verify "$ROOT/dist/common" )
+        fi
+    fi
     fleet_scheduler_detect
     if [[ $option == --resume ]]; then
         fleet_submit_and_record
@@ -62,7 +74,9 @@ fleet_prepare() {
     if [[ $FLEET_BUILD_READY == 0 ]]; then
         echo "Source build blocked. Set FLEET_GCC to a working GCC path for compiler issues. Other runtimes remain independent."
     fi
-    if [[ -n ${RESEARCH_SIF:-}${RESEARCH_SHA256:-} ]]; then
+    if [[ -n $image_action ]]; then
+        echo "Application $image_action in dist/common. An existing bundle will be verified and reused."
+    elif [[ -n ${RESEARCH_SIF:-}${RESEARCH_SHA256:-} ]]; then
         echo 'Workload selection: pinned application SIF. A failed checksum stops application tests.'
     else
         echo 'Workload selection: local controls. Supply RESEARCH_SIF and RESEARCH_SHA256 for cross-site image evidence.'
@@ -206,7 +220,7 @@ fleet_stage_inputs() {
         RESEARCH_SIF=$session/source/python.sif
         RESEARCH_SHA256=$(digest "$RESEARCH_SIF")
     fi
-    if [[ $FLEET_OFFLINE == 0 ]]; then
+    if [[ $FLEET_OFFLINE == 0 && -z ${image_action:-} ]]; then
         (set -e; fetch "$PIP_URL" "$PIP_SHA"; fetch "$IDNA_URL" "$IDNA_SHA") > "$session/wheels.log" 2>&1 &
         if ! wait "$!"; then echo "Wheel staging failed. See wheels.log."; fi
     fi
@@ -244,6 +258,7 @@ fleet_submit_and_record() {
 
 fleet_queue() {
     local stage dependency=''
+    local -a selected
     [[ -s $session/roles && -s $session/control && -s $session/inputs ]] ||
         die "No eligible compute controls in this run."
     if [[ $FLEET_SCHEDULER == none || $FLEET_SCHEDULER == ambiguous ]]; then
@@ -257,6 +272,10 @@ fleet_queue() {
         die "The first job used another scheduler. No new submission."
     fi
     fleet_inputs | cmp -s - "$session/inputs" || die "Kit or workload settings changed. Start a fresh auto run."
+    if [[ -s $session/application ]]; then
+        mapfile -t selected < "$session/application"
+        verify "${selected[0]}" "${selected[1]}" >/dev/null
+    fi
     for stage in one two; do
         if [[ ! -e $session/$stage.id ]]; then
             if [[ ! -e $session/job-$stage.sh ]]; then
@@ -338,7 +357,25 @@ fleet_continue() {
     export PATH=$original_path
     if [[ -n $original_cc ]]; then export CC=$original_cc; else unset CC; fi
     unset SIF SIF_SHA256
+    if [[ -n $image_action ]]; then
+        echo "Preparing the shared Python and MPICH image"
+        if ! bash discovery/common.sh "$session" "$image_action" > "$session/common.log" 2>&1; then
+            tail -6 "$session/common.log" >&2
+            echo BLOCKED | tee "$session/python.state" "$session/one.state" "$session/two.state" >/dev/null
+            fleet_progress
+            die "No verified application bundle. See $session/common.log. No jobs submitted."
+        fi
+        RESEARCH_SIF=$ROOT/dist/common/portable.sif
+        RESEARCH_SHA256=$(<"$session/common.sha256")
+        echo "Transfer dist/common through trusted storage. Keep the original digest."
+        echo "export COMMON_SHA256=$RESEARCH_SHA256"
+    fi
     fleet_stage_inputs || rc=1
+    if [[ -n $image_action && ! -s $session/application ]]; then
+        echo BLOCKED | tee "$session/one.state" "$session/two.state" >/dev/null
+        fleet_progress
+        die "Application check failed. No jobs submitted."
+    fi
     fleet_inputs > "$session/inputs"
     if [[ $option == --login-only ]]; then
         echo 'NOT REQUESTED' | tee "$session/one.state" "$session/two.state" >/dev/null

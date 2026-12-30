@@ -8,6 +8,7 @@ export ROOT
 die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
 usage() {
     echo 'Usage: ./fleet auto SITE [--plan|--login-only|--resume] | status SITE'
+    echo '       ./fleet auto SITE --build-image|--use-image [--login-only]'
     echo '       ./fleet run SITE | collect SITE | report [record.json ...]'
     echo '       ./fleet gather [--plan|--pull] [SITE ...]'
     echo '       ./fleet app SITE system|rpm|build python|https|one|two'
@@ -19,8 +20,10 @@ case ${1:-} in
     app)
         [[ $# == 4 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ &&
            $3 =~ ^(system|rpm|build)$ && $4 =~ ^(python|https|one|two)$ ]] || { usage >&2; exit 2; } ;;
-    auto) [[ $# -ge 2 && $# -le 3 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ &&
-              ( $# == 2 || $3 =~ ^--(plan|login-only|resume)$ ) ]] || { usage >&2; exit 2; } ;;
+    auto) [[ $# -ge 2 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ &&
+              ( $# == 2 || $# == 3 && $3 =~ ^--(plan|login-only|resume|build-image|use-image)$ ||
+                $# == 4 && $3 =~ ^--(build-image|use-image)$ && $4 == --login-only ) ]] ||
+              { usage >&2; exit 2; } ;;
     worker) [[ $# == 5 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ && $4 =~ ^[a-f0-9]{64}$ &&
                 $5 =~ ^(one|two)$ ]] || die "Use the generated batch script." ;;
     run|collect|status) [[ $# == 2 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ ]] ||

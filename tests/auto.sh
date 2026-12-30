@@ -17,7 +17,7 @@ cp scripts/{build,release,runtime,mpi,python}.sh "$tmp/scripts/"
 cp src/{mpi.c,python_check.py} "$tmp/src/"
 cd "$tmp"
 unset WORK WORKDIR REQUIRE_HOST_FIPS USE_STAGED_GO FLEET_SCHEDULER FLEET_ACCOUNT FLEET_QUEUE FLEET_APP
-unset SLURM_JOB_ID PBS_JOBID SIF SIF_SHA256 RESEARCH_SIF RESEARCH_SHA256 BUILD_TMPDIR FLEET_GCC_MIN
+unset SLURM_JOB_ID PBS_JOBID SIF SIF_SHA256 RESEARCH_SIF RESEARCH_SHA256 BUILD_TMPDIR FLEET_GCC_MIN COMMON_SHA256
 export FLEET_OFFLINE=1 FLEET_RPM=epel9 PATH="$tmp/bin:/usr/bin:/bin"
 echo input > dist/fixture
 echo original > bin/apptainer
@@ -147,4 +147,43 @@ grep -q 'Private build prerequisite blocked. gcc-version' fleet-results/REPORT.m
 [[ $(grep -cx build checks) == 2 && $(wc -l < calls) == 5 ]]
 if TEST_FIPS=0 run auto fourth --plan; then exit 1; fi
 [[ $(wc -l < calls) == 5 ]]
+if run auto conflict --build-image; then exit 1; fi
+mv portable.local.sh custom-settings
+if run auto missing --use-image; then exit 1; fi
+if run auto broken --build-image; then exit 1; fi
+grep -q 'No verified application bundle' transcript
+[[ $(wc -l < calls) == 5 && ! -e dist/common ]]
+# Reuse a synthetic transferred image. No application build or extra wheel fetch.
+cat >> scripts/release.sh <<'SH'
+PIP_SHA=$(digest "$ROOT/dist/fixture")
+IDNA_SHA=$PIP_SHA
+SH
+export ROOT=$tmp
+# shellcheck disable=SC1091
+source scripts/release.sh
+mkdir dist/common
+cp dist/fixture "dist/common/$PIP_WHEEL"
+cp dist/fixture "dist/common/$IDNA_WHEEL"
+cp shared.sif dist/common/portable.sif
+(cd dist/common && sha256sum portable.sif > portable.sif.sha256)
+export COMMON_SHA256
+COMMON_SHA256=$(digest shared.sif)
+run auto builder --build-image --login-only
+[[ $(wc -l < calls) == 5 && -f dist/$PIP_WHEEL && -f dist/$IDNA_WHEEL ]]
+s=$tmp/work/$(<work/auto-builder.current)
+[[ $(<"$s/common.sha256") == "$COMMON_SHA256" && ! -e $s/local ]]
+run auto receiver --use-image
+s=$tmp/work/$(<work/auto-receiver.current)
+[[ $(<"$s/common.sha256") == "$COMMON_SHA256" && ! -e $s/local ]]
+for job in one two; do PBS_JOBID=19.pbs bash "$s/job-$job.sh" >> transcript 2>&1; done
+if COMMON_SHA256=$(digest dist/fixture) run auto mismatch --use-image; then exit 1; fi
+echo corrupted >> dist/common/portable.sif
+if run auto builder --resume; then exit 1; fi
+if run auto corrupt --build-image; then exit 1; fi
+if run auto corrupt --use-image; then exit 1; fi
+echo 'second line' >> dist/common/portable.sif.sha256
+if run auto malformed --use-image; then exit 1; fi
+grep -q 'Invalid application checksum file' transcript
+[[ $(wc -l < calls) == 7 && $(grep -cx python-image checks) == 1 ]]
+echo 'PASS common image reuse, offline test wheels, worker selection and failure gates'
 echo 'PASS automatic site flow, staging decisions, both workers, evidence, rejection recovery and input drift'

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import sys
 import tempfile
@@ -423,7 +424,7 @@ def linked(app, parent):
             and app["utc"] >= parent.get("measured_utc", parent["utc"]))
 
 
-def application_tables(apps, logins, current, polls):
+def application_tables(apps, logins, current, polls, snapshot=None):
     """Compare by full immutable SIF, workload and runtime role within a baseline."""
     rounds, rows, environments, downloads, controls = {}, [], [], [], {}
     for app in sorted(apps, key=lambda x: (x["site"], x["utc"], digest(x))):
@@ -478,6 +479,8 @@ def application_tables(apps, logins, current, polls):
     else:
         detail += ["", "No application attempts supplied."]
     status = []
+    if snapshot is not None:
+        snapshot["reach"] = max((len(s) for s in coverage.values()), default=0)
     for (sif, test, role), sites in sorted(coverage.items()):
         if len(sites) >= 2:
             status.append("Image `{}` with the {} runtime passed offline Python installation and both MPI placements "
@@ -508,7 +511,7 @@ def application_tables(apps, logins, current, polls):
     return status, detail
 
 
-def summarize(records, apps, progress=()):
+def summarize(records, apps, progress=(), snapshot=None):
     polls = gather_status()
     sites = sorted(set(polls) | {r["site"] for r in records + apps})
     current, rows, findings = {}, [], []
@@ -560,7 +563,10 @@ def summarize(records, apps, progress=()):
              "Collection dates describe file retrieval, not a fresh test run."]
     if findings:
         high += [""] + ["- " + x for x in findings]
-    status, detail = application_tables(apps, {digest(r): r for r in records}, current, polls)
+    if snapshot is not None:
+        snapshot["sites"] = len(sites)
+        snapshot["current"] = [r for s, r in current.items() if r and (s not in polls or polls[s][2] == "OK")]
+    status, detail = application_tables(apps, {digest(r): r for r in records}, current, polls, snapshot)
     if progress:
         stages, history = {}, []
         for event in sorted(progress, key=lambda t: (t["utc"], t["fraction"])):
@@ -597,8 +603,16 @@ def report(files):
 def reports(unique):
     records = [r for r in unique if r["schema"] == SCHEMA]
     apps = [r for r in unique if r["schema"] == APPLICATION]
-    high, detail = summarize(records, apps, [r for r in unique if r["schema"] == PROGRESS])
-    atomic(OUT / "REPORT.md", render(records) + detail)
+    snapshot = {}
+    high, detail = summarize(records, apps, [r for r in unique if r["schema"] == PROGRESS], snapshot)
+    report_text = render(records) + detail
+    # A standalone copy of this script can still produce both Markdown files.
+    brief = Path(__file__).resolve().with_name("brief.py")
+    if brief.is_file():
+        page = runpy.run_path(str(brief))["document"](snapshot, high, report_text)
+        atomic(OUT / "REPORT.html", page)
+        print("Printable report", OUT / "REPORT.html")
+    atomic(OUT / "REPORT.md", report_text)
     atomic(OUT / "SUMMARY.md", high)
     print("Summary", OUT / "SUMMARY.md")
     print("Report {}   ({} records)".format(OUT / "REPORT.md", len(unique)))
