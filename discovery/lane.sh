@@ -143,7 +143,11 @@ inspect_binaries() {
     local info header tags value PATH=$PATH
     cli_sha=$(digest "$APP")
     if [[ -f $STARTER ]]; then starter_sha=$(digest "$STARTER"); fi
-    if [[ $role == build && ${USE_STAGED_GO:-0} == 1 && -x $WORK/toolchain/bin/go ]]; then
+    if [[ -n ${FLEET_GO_READER:-} && -x $FLEET_GO_READER/bin/go ]]; then
+        local GOROOT=$FLEET_GO_READER
+        export GOROOT
+        PATH=$GOROOT/bin:$PATH
+    elif [[ $role == build && ${USE_STAGED_GO:-0} == 1 && -x $WORK/toolchain/bin/go ]]; then
         local GOROOT=$WORK/toolchain
         export GOROOT
         PATH=$GOROOT/bin:$PATH

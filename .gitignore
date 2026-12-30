@@ -3,6 +3,7 @@
 /fleet-results/
 /fleet.local.json
 /portable.local.sh
+/scheduler.local.sh
 apptainer-survey.????????
 *.log
 *.out

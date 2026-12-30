@@ -7,7 +7,7 @@ import re
 import stat
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "fleet-results"
@@ -17,6 +17,10 @@ ROLES = ("system", "rpm", "build")
 TITLES = {"system": "System", "rpm": "RPM", "build": "Our build", "original": "Original build"}
 SCHEMA = "apptainer-login-v1"
 APPLICATION = "apptainer-application-v1"
+PROGRESS = "apptainer-progress-v1"
+PHASES = ("login", "python", "one", "two")
+PROGRESS_STATES = ("PASS", "REVIEW", "BLOCKED", "SUBMITTED", "RUNNING", "INTERRUPTED",
+                   "NO RESULT", "SUBMISSION ERROR", "NOT REQUESTED", "NO SCHEDULER")
 STAGES = ("python", "https", "one", "two")
 STATES = ("PASS", "FAIL", "BLOCKED", "UNTESTED")
 UNKNOWN = "unknown"
@@ -121,6 +125,23 @@ def fresh(folder):
     archive = text(folder / "source-digest").strip() or None
     compiled = text(folder / "compile").strip()
     notes = []
+    if (folder / "prereqs.log").is_file():
+        prereqs = text(folder / "prereqs.log")
+        gcc = field(r"^gcc_version=([0-9.]+) ", prereqs)
+        selected = field(r"^selected_go=(system|staged)\b", prereqs)
+        scheduler = text(folder / "scheduler").strip()
+        package = text(folder / "package-source").strip()
+        blocked = text(folder / "build-reason").strip()
+        notes.append("Automatic selection. GCC {}, Go {}, RPM source {}, scheduler {}.".format(
+            gcc, selected, package, scheduler))
+        if blocked != "ok":
+            notes.append("Private build prerequisite blocked. " + blocked)
+        if "scratch_rejected=" in prereqs:
+            notes.append("Rejected unusable compiler scratch and checked alternate storage.")
+        if text(folder / "seccomp-choice").strip() == "private":
+            notes.append("The host libseccomp compile, link or execution check failed. Selected private libseccomp.")
+        if (folder / "helper").is_file():
+            notes.append("SquashFUSE helper selection. " + text(folder / "helper").strip())
     if compiled == "PASS":
         require(archive and "APPTAINER_SUID_INSTALL=0" in build_log.splitlines(), "Missing non-setuid build evidence")
         notes.append("Private source build passed the non-setuid audit.")
@@ -142,9 +163,21 @@ def fresh(folder):
 
 
 def validate(record):
-    require(record["schema"] in (SCHEMA, APPLICATION) and re.fullmatch(SITE, record["site"]), "Unknown schema or site alias")
+    require(record["schema"] in (SCHEMA, APPLICATION, PROGRESS) and re.fullmatch(SITE, record["site"]), "Unknown schema or site alias")
     datetime.strptime(record["utc"], "%Y-%m-%dT%H:%M:%SZ")
+    if record["schema"] == PROGRESS:
+        require(re.fullmatch(HASH, record["parent_sha256"]) and
+                record["scheduler"] in ("none", "ambiguous", "slurm", "pbs") and
+                all(record[k] in PROGRESS_STATES for k in PHASES) and
+                re.fullmatch("[0-9]{6}", record["fraction"]), "Invalid automatic run status")
+        return record
     if record["schema"] == APPLICATION:
+        scope = record.get("scope", "portable")
+        require(scope in ("portable", "control", "smoke"), "Invalid application scope")
+        if scope == "smoke":
+            require(record["stage"] in ("one", "two"), "Invalid compute smoke test")
+        if scope == "control" and record["stage"] in ("one", "two") and record["result"] == "PASS":
+            require(re.fullmatch(HASH, record["mpi_probe_sha256"]), "Missing locally compiled MPI probe")
         require(record.get("wheel_source") in (None, "public", "site mirror"), "Invalid wheel source")
         require("ca_sha256" not in record or re.fullmatch(HASH, record["ca_sha256"]), "Invalid CA bundle hash")
         require(record["role"] in ROLES and record["stage"] in STAGES and
@@ -160,7 +193,8 @@ def validate(record):
                 require(re.fullmatch(HASH, record["ca_sha256"]), "Missing CA bundle hash")
                 expected = (1, 0, 0)
             else:
-                expected = (2 if record["stage"] == "two" else 1, 2, 3)
+                nodes = 2 if record["stage"] == "two" else 1
+                expected = (nodes, 0, 0) if scope == "smoke" else (nodes, 2, 3)
         require(tuple(record[k] for k in ("nodes", "ranks", "sum")) == expected, "Unexpected rank or placement evidence")
         return record
     require(record["method"] in ("collect", "run"), "Invalid trial origin")
@@ -380,6 +414,9 @@ def linked(app, parent):
     if not parent or parent["site"] != app["site"]:
         return False
     role = app["role"]
+    if app.get("scope", "portable") != "portable" and app["stage"] in ("one", "two"):
+        if app["sif_sha256"] != parent["images"][0]["sha256"]:
+            return False
     choices = {i[role].get("sha256") for i in parent["images"]}
     overlays = {i[role].get("overlay") for i in parent["images"]}
     return (choices == {app["cli_sha256"]} and overlays == {app["overlay"]}
@@ -388,9 +425,10 @@ def linked(app, parent):
 
 def application_tables(apps, logins, current, polls):
     """Compare by full immutable SIF, workload and runtime role within a baseline."""
-    rounds, rows, environments, downloads = {}, [], [], []
+    rounds, rows, environments, downloads, controls = {}, [], [], [], {}
     for app in sorted(apps, key=lambda x: (x["site"], x["utc"], digest(x))):
         site, role = app["site"], app["role"]
+        scope = app.get("scope", "portable")
         parent = logins.get(app["parent_sha256"])
         if not linked(app, parent):
             label = "Unlinked"
@@ -401,9 +439,12 @@ def application_tables(apps, logins, current, polls):
         else:
             label = "Linked"
             key = (app["sif_sha256"], app["test_sha256"], role, site)
-            rounds.setdefault(key, {}).setdefault(app["stage"], []).append(app)
+            if scope == "portable":
+                rounds.setdefault(key, {}).setdefault(app["stage"], []).append(app)
+            else:
+                controls.setdefault((site, role), {}).setdefault((scope, app["stage"]), []).append(app)
         trial = site + " A" + str(len(rows) + 1)
-        rows.append([trial, app["utc"], role, app["stage"], app["result"], label,
+        rows.append([trial, app["utc"], role, scope, app["stage"], app["result"], label,
                      app["sif_sha256"][:12], app["test_sha256"][:12], app["cli_sha256"][:12], app.get("reason", "-")])
         if app["stage"] in ("one", "two"):
             environments.append([trial, app.get("os"), app.get("compute_os", "-"), app.get("mpi4py", "-"),
@@ -425,7 +466,7 @@ def application_tables(apps, logins, current, polls):
         if all(states[i] == "PASS" for i in (0, 2, 3)):
             coverage.setdefault((sif, test, role), set()).add(site)
     if rows:
-        detail += table(rows, "Application attempts", ["Trial", "UTC", "Runtime", "Stage", "Result", "Link",
+        detail += table(rows, "Application attempts", ["Trial", "UTC", "Runtime", "Scope", "Stage", "Result", "Link",
                         "SIF", "Test", "CLI", "Reason"])
         if environments:
             detail += table(environments, "MPI environments and results", ["Trial", "Launch OS", "Compute OS",
@@ -447,13 +488,27 @@ def application_tables(apps, logins, current, polls):
                       "and runtime role passing Python installation and both MPI placements on at least two sites.")
     if brief:
         status += table(brief, "Latest application tests", ["Site", "Runtime", "SIF", "Test", "Python", "HTTPS", "1 node", "2 nodes"])
+    if controls:
+        stages = [("smoke", "one"), ("smoke", "two")] + [("control", stage) for stage in STAGES]
+        local = []
+        for (site, role), attempts in sorted(controls.items()):
+            values = []
+            for key in stages:
+                attempt = latest(attempts.get(key, []))
+                values.append(attempt["result"] if attempt else ("TIE" if key in attempts else "UNTESTED"))
+            local.append([site, role] + values)
+        status += table(local, "Local controls", ["Site", "Runtime", "Shell 1 node", "Shell 2 nodes",
+                        "Local Python", "Local HTTPS", "Host MPI 1 node", "Host MPI 2 nodes"])
+        status += ["", "Shell controls check identity, namespaces, writable binds and placement. "
+                   "Locally assembled Python images and site-compiled MPI probes are excluded from cross-site image coverage. "
+                   "A submitted job with no result remains untested."]
     status += ["", "The MPI test requires two communicating ranks and a sum of 3 on the requested number of hosts. "
                "It does not measure network speed or identify the active fabric. HTTPS verifies a download with the selected "
                "CA bundle. An endpoint with a known DoD trust chain is needed to establish DoD-specific trust."]
     return status, detail
 
 
-def summarize(records, apps):
+def summarize(records, apps, progress=()):
     polls = gather_status()
     sites = sorted(set(polls) | {r["site"] for r in records + apps})
     current, rows, findings = {}, [], []
@@ -506,6 +561,21 @@ def summarize(records, apps):
     if findings:
         high += [""] + ["- " + x for x in findings]
     status, detail = application_tables(apps, {digest(r): r for r in records}, current, polls)
+    if progress:
+        stages, history = {}, []
+        for event in sorted(progress, key=lambda t: (t["utc"], t["fraction"])):
+            site = event["site"]
+            values = [site, event["utc"], event["scheduler"]] + [event[k] for k in PHASES]
+            history.append(values + [event["parent_sha256"][:12]])
+            if (current.get(site) and digest(current[site]) == event["parent_sha256"] and
+                    (site not in polls or polls[site][2] == "OK")):
+                stages[site] = values
+        headers = ["Site", "Snapshot UTC", "Scheduler", "Login", "Python", "1 node", "2 nodes"]
+        if stages:
+            high += table([stages[k] for k in sorted(stages)], "Automatic run progress", headers)
+            high += ["", "These are saved observations. SUBMITTED and RUNNING do not confirm completion. "
+                     "Compute outcomes cover eligible runtimes only. Check the individual workload rows below."]
+        detail += table(history, "Automatic run history", headers + ["Baseline"])
     high += ["", "## One image across sites", ""] + status
     high += ["", "[Technical evidence and historical results](REPORT.md)"]
     if polls:
@@ -527,11 +597,27 @@ def report(files):
 def reports(unique):
     records = [r for r in unique if r["schema"] == SCHEMA]
     apps = [r for r in unique if r["schema"] == APPLICATION]
-    high, detail = summarize(records, apps)
+    high, detail = summarize(records, apps, [r for r in unique if r["schema"] == PROGRESS])
     atomic(OUT / "REPORT.md", render(records) + detail)
     atomic(OUT / "SUMMARY.md", high)
     print("Summary", OUT / "SUMMARY.md")
     print("Report {}   ({} records)".format(OUT / "REPORT.md", len(unique)))
+
+
+def progress_snapshot(alias, folder):
+    now = datetime.now(timezone.utc)
+    data = dict(schema=PROGRESS, site=alias, utc=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                fraction=now.strftime("%f"), parent_sha256=text(folder / "baseline.sha256").strip(),
+                scheduler=text(folder / "queued-with").strip() or text(folder / "scheduler").strip())
+    for key in PHASES:
+        state = text(folder / (key + ".state")).strip()
+        submitted = (folder / (key + ".id")).is_file()
+        data[key] = state or ("SUBMITTED" if submitted else "NO RESULT")
+    validate(data)
+    value = data["record_sha256"] = digest(data)
+    name = "{}-{}-{}.json".format(alias, data["utc"].replace(":", ""), value[:12])
+    atomic(OUT / name, json.dumps(data, sort_keys=True, indent=2) + "\n")
+    report([])
 
 
 def main(argv):
@@ -542,6 +628,9 @@ def main(argv):
             "Use an owner-only fleet-results directory.")
     if argv and argv[0] == "report":
         report(argv[1:])
+        return
+    if len(argv) == 3 and argv[0] == "progress":
+        progress_snapshot(argv[1], Path(argv[2]))
         return
     require(len(argv) == 4 and argv[0] == "save" and argv[3] in ("run", "collect"), "Invalid command")
     _, alias, folder, method = argv

@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # One private record per run. The report command also works on an offline workstation.
-# shellcheck disable=SC1091,SC2034
+# shellcheck disable=SC1091,SC2034,SC2031
 set -eo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")" && pwd -P)
 export ROOT
 die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
 usage() {
-    echo 'Usage: ./fleet run SITE | collect SITE | report [record.json ...]'
+    echo 'Usage: ./fleet auto SITE [--plan|--login-only|--resume] | status SITE'
+    echo '       ./fleet run SITE | collect SITE | report [record.json ...]'
     echo '       ./fleet gather [--plan|--pull] [SITE ...]'
     echo '       ./fleet app SITE system|rpm|build python|https|one|two'
-    echo 'Read README.md. Only gather --pull opens SSH. No scheduler submissions.'
+    echo 'auto and auto --resume can submit one- and two-node jobs. Only gather --pull opens SSH.'
 }
 case ${1:-} in
     report) shift; exec python3 -I -S "$ROOT/discovery/fleet.py" report "$@" ;;
@@ -18,17 +19,23 @@ case ${1:-} in
     app)
         [[ $# == 4 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ &&
            $3 =~ ^(system|rpm|build)$ && $4 =~ ^(python|https|one|two)$ ]] || { usage >&2; exit 2; } ;;
-    run|collect) [[ $# == 2 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ ]] ||
+    auto) [[ $# -ge 2 && $# -le 3 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ &&
+              ( $# == 2 || $3 =~ ^--(plan|login-only|resume)$ ) ]] || { usage >&2; exit 2; } ;;
+    worker) [[ $# == 5 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ && $4 =~ ^[a-f0-9]{64}$ &&
+                $5 =~ ^(one|two)$ ]] || die "Use the generated batch script." ;;
+    run|collect|status) [[ $# == 2 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ ]] ||
         die "Choose a short site alias using letters, digits, underscores or hyphens." ;;
     help|-h|--help|'') usage; exit ;;
     *) usage >&2; exit 2 ;;
 esac
 operation=$1
 alias_id=$2
+session=''
 cd "$ROOT"
 [[ $(uname -s) == Linux && $UID == "$EUID" && $UID != 0 ]] || die "Use an ordinary Linux account."
 if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
-if [[ $operation == app && -f portable.local.sh ]]; then source ./portable.local.sh; fi
+if [[ $operation =~ ^(app|auto|worker)$ && -f portable.local.sh ]]; then source ./portable.local.sh; fi
+if [[ $operation == auto && -f scheduler.local.sh ]]; then source ./scheduler.local.sh; fi
 set -euo pipefail
 umask 077
 export LC_ALL=C GOTOOLCHAIN=local GOPROXY=off GOWORK=off
@@ -37,11 +44,16 @@ export FLEET_OFFLINE=${FLEET_OFFLINE:-0}
 python3 -I -S -c 'import sys; sys.exit(sys.version_info < (3,6))' || die "Use Python 3.6 or newer."
 WORK=${WORK:-$ROOT/work}
 [[ $WORK =~ ^/[a-zA-Z0-9_./+-]+$ ]] || die "Use an absolute WORK path without spaces."
-if [[ $operation == run ]]; then mkdir -p "$WORK"; fi
+if [[ $operation == run || $operation == auto ]]; then mkdir -p "$WORK"; fi
 WORK=$(cd "$WORK" && pwd -P)
 [[ -O $WORK && $(stat -c %a "$WORK") =~ ^[02]?700$ && $WORK =~ ^/[a-zA-Z0-9_./+-]+$ ]] ||
     die "Use an owner-only WORK directory."
 export WORK
+unset FLEET_TEST_SCOPE FLEET_HELPER_DIR FLEET_LOCAL_MPI FLEET_LOCAL_MPI_SHA FLEET_GO_READER
+if [[ $operation =~ ^(auto|worker|status)$ ]]; then
+    source discovery/auto.sh
+    fleet_dispatch "$@"
+fi
 if [[ $operation == app ]]; then
     [[ ${REQUIRE_HOST_FIPS:-1} == 1 ]] || die "Keep REQUIRE_HOST_FIPS=1 for portable tests."
     [[ $FLEET_OFFLINE == 0 || $4 != https ]] || die "HTTPS tests are disabled by FLEET_OFFLINE=1."
@@ -68,12 +80,14 @@ source discovery/native.sh
 os_id=$(source /etc/os-release; printf '%s' "$ID")
 os_version=$(source /etc/os-release; printf '%s' "$VERSION_ID")
 arch=$(uname -m)
+if [[ $operation == auto ]]; then fleet_prepare; fi
 if [[ -n ${FLEET_RPM_PATH:-}${FLEET_RPM_SHA256:-} ]]; then
     FLEET_RPM=local
 elif [[ -z ${FLEET_RPM:-} ]]; then
     case $os_id:${os_version%%.*}:$arch in
         rhel:9:x86_64|rocky:9:x86_64|almalinux:9:x86_64|ol:9:x86_64) FLEET_RPM=epel9 ;;
-        *) FLEET_RPM=none ;;
+        *) FLEET_RPM=none
+           if [[ $operation == auto ]]; then fleet_site_rpm; fi ;;
     esac
 fi
 [[ $FLEET_RPM =~ ^(epel9|local|none)$ ]] || die "Use FLEET_RPM=local, epel9 or none."
@@ -118,7 +132,15 @@ build_private() {
     local -a extra=()
     host_policy
     if [[ ${USE_STAGED_GO:-0} == 1 ]]; then extra+=(--go); fi
-    if ! pkg-config --atleast-version=2.3.1 libseccomp; then extra+=(--seccomp); fi
+    if [[ $operation == auto ]]; then
+        (set -e; prepare_build_tmp; probe_seccomp) > "$session/seccomp-probe.log" 2>&1 &
+        if wait "$!"; then
+            echo system > "$session/seccomp-choice"
+        else
+            extra+=(--seccomp)
+            echo private > "$session/seccomp-choice"
+        fi
+    elif ! pkg-config --atleast-version=2.3.1 libseccomp; then extra+=(--seccomp); fi
     if [[ $FLEET_OFFLINE == 0 ]]; then ./check fetch "${extra[@]}"; fi
     verify "$ROOT/dist/$ARCHIVE" "$SOURCE_SHA"
     printf '%s\n' "$SOURCE_SHA" > "$session/source-digest"
@@ -129,17 +151,26 @@ build_private() {
         ./check build
     fi
 }
+if [[ $operation == auto && $FLEET_BUILD_READY == 1 && ${USE_STAGED_GO:-0} == 1 ]]; then
+    fleet_staged_reader
+fi
 attempt_role system
 attempt_role rpm
-echo "Building Apptainer $VERSION privately"
-# Wait outside the child so a failed command inside the build always stops it.
-( set -e; build_private ) > "$session/compile.log" 2>&1 &
-if wait "$!"; then
-    echo PASS > "$session/compile"
-    attempt_role build
-else
+if [[ $operation == auto && $FLEET_BUILD_READY == 0 ]]; then
     echo BLOCKED > "$session/compile"
-    echo "Source build stopped. See compile.log."
+    echo "Build prerequisite unavailable ($FLEET_BUILD_REASON). See prereqs.log." | tee "$session/compile.log"
+else
+    echo "Building Apptainer $VERSION privately"
+    # Wait outside the child so a failed command inside the build always stops it.
+    ( set -e; build_private ) > "$session/compile.log" 2>&1 &
+    if wait "$!"; then
+        echo PASS > "$session/compile"
+        if [[ $operation == auto ]]; then fleet_helper; fi
+        attempt_role build
+    else
+        echo BLOCKED > "$session/compile"
+        echo "Source build stopped. See compile.log."
+    fi
 fi
 # If the first available builder came later, only retry roles that lacked a SIF.
 if [[ -n $FLEET_IMAGE_SHA256 ]]; then
@@ -151,4 +182,8 @@ if [[ -n $FLEET_IMAGE_SHA256 ]]; then
     done
     printf '%s\n' "$FLEET_IMAGE_SHA256" > "$session/image-digest"
 fi
-exec python3 -I -S discovery/fleet.py save "$alias_id" "$session" run
+if [[ $operation == auto ]]; then
+    fleet_continue
+else
+    exec python3 -I -S discovery/fleet.py save "$alias_id" "$session" run
+fi

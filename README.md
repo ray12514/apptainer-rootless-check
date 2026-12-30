@@ -8,13 +8,71 @@
 | 2. Distribution RPM | A signed package extracted into private storage | Whether those packaged binaries run here without rebuilding them |
 | 3. Our build | Apptainer 1.6.1 built from verified source in a fresh private prefix | Whether the account can build it and run the identical workload |
 
-The same login image and checks apply to all three. Missing inputs stay visible. The kit uses no sudo, changes no system packages and submits no jobs. Use **one alias per real system** throughout.
+The kit uses no sudo and changes no system packages. Use **one alias per real system** throughout. Keep the same alias when you rerun a system. The GitHub examples are for the connected proof of concept. For internal GitLab and staged inputs, use [the internal workflow](#use-an-internal-copy).
 
-1. [Continue a saved comparison](#continue-an-existing-three-way-comparison) or [run a new one](#run-on-a-new-system) on each login host.
-2. [Test one application image](#run-one-application-image-across-sites) on the hosts and in compute allocations. You can collect the login evidence first and add these tests later.
-3. [Collect results across systems](#collect-results-across-systems) on one reporting machine. Read **`fleet-results/SUMMARY.md`** for the conclusions and **`fleet-results/REPORT.md`** for the underlying evidence.
+## Start here for an automatic run
 
-The GitHub commands below are for a connected proof of concept. For internal GitLab and staged inputs, use [the internal workflow](#use-an-internal-copy).
+Use an ordinary account on the Linux login host. Start outside an allocation, in a project directory shared with compute nodes. Keep the preloaded environment. You need Bash, Python 3.6+, executable private storage and permission to run small checks here. No existing Apptainer installation is required for the source build.
+
+**Existing checkout** — from the kit directory, paste this once. It starts a fresh trial and preserves older installations and reports in the trial history. **By default it requests two batch jobs** with two tasks each, up to ten minutes per job. Use the preview or login-only command below to avoid submissions.
+
+```bash
+git pull --ff-only &&
+export WORKDIR &&
+./fleet auto site01
+```
+
+**New system** — change `site02` to a new alias. No settings file is required for defaults.
+
+```bash
+git clone https://github.com/ray12514/apptainer-rootless-check.git &&
+cd apptainer-rootless-check &&
+export WORKDIR &&
+./fleet auto site02
+```
+
+| Command from the kit directory | What happens |
+| --- | --- |
+| `./fleet auto site01 --plan` | Detect OS, scheduler, compiler, Linux headers, Go, libseccomp metadata, scratch and FIPS status. Runs small local probes. No downloads, Apptainer build or submission. |
+| `./fleet auto site01 --login-only` | Start a new comparison, stage inputs and prepare the Python and MPI tests. Stop before submitting jobs. |
+| `./fleet auto site01` | Do the same, then submit one node and two nodes. Returns after submission. The second job waits for the first to finish, even if one test failed. |
+| `./fleet status site01` | Show the latest saved stages and refresh local reports. This reads files. Use the scheduler to check a job that has no completion record. |
+| `./fleet auto site01 --resume` | Use the last automatic comparison and submit only missing jobs after a login-only run or a corrected scheduler rejection. It does not rebuild or repeat accepted jobs. |
+
+**After the jobs**, [collect results across systems](#collect-results-across-systems). Open **`fleet-results/SUMMARY.md`** for the conclusions and **`fleet-results/REPORT.md`** for the underlying evidence. Each worker refreshes these files and leaves private logs in the printed evidence directory. A partial run can return a nonzero exit even when jobs were submitted. Check status before starting another run. Keep the kit and workload settings unchanged until both jobs finish.
+
+### What the automatic run handles
+
+| Check | Automatic action |
+| --- | --- |
+| Storage and compiler | Test execution in the installation directory and try `BUILD_TMPDIR`, `WORKDIR` and private trial scratch. Compile, link and run a GCC probe with Linux headers. Use that GCC for the private build and restore the site MPI wrapper for the MPI test. GCC itself is never built. |
+| Go and FIPS | Check the loaded Go first. If absent, too old or unsupported, select the pinned, checksum-verified **prebuilt Go 1.26.12** on Linux x86_64. Other architectures need a compatible local Go. The private build checks cgo and the crypto provider. Red Hat Go 1.26 uses the native FIPS path to avoid the image OpenSSL startup dependency. A failed FIPS test is never retried with relaxed settings. |
+| libseccomp and SquashFUSE | Compile, link and run a libseccomp probe. Build private libseccomp if the installed files do not work, even when metadata exists. Try a private SquashFUSE helper for the private build if missing. Kernel policy and device access still apply. |
+| Native package | Use pinned EPEL on supported EL9 x86_64 hosts. Try [Zypper download](https://manpages.opensuse.org/Tumbleweed/zypper/zypper.8.en.html) with existing metadata on SUSE, or DNF download on supported older EL hosts. Verify the RPM signature and payload before private extraction. An unavailable or incompatible package leaves its own row blocked. A [local signed RPM and digest](#run-on-a-new-system) override discovery. |
+| Login and compute | Try system, RPM and private build independently. Eligible non-setuid runtimes repeat the shell, identity, namespace and writable bind checks on compute nodes. A login namespace or FUSE restriction can still permit a compute test. The kit needs a usable control SIF and verified executable. |
+| No application SIF yet | Try to assemble a local Python image using the private build and host CPython 3.10+. Install a pinned wheel offline. Compile the local MPI program with `mpicc` or the site `cc` wrapper and retry missing compiler support in the allocation. These local checks do not count toward shared-image portability. |
+| [One application SIF](#run-one-application-image-across-sites) configured | Test the same pinned SIF with each eligible runtime. Run Python on login and the in-image mpi4py collective in both allocations. Configure a site wheel URL to test HTTPS with your selected public CA bundle. An invalid image digest blocks this test. |
+
+### Only if a site needs overrides
+
+**PBS needs no hand-written job template.** The kit generates [PBS Pro or OpenPBS](https://help.altair.com/2024.1.0/PBS%20Professional/PBSUserGuide2024.1.pdf#page=42) and [Slurm](https://slurm.schedmd.com/sbatch.html) scripts. It omits the queue, partition and account by default. The site must supply usable defaults or you must supply the required fields. If both `qsub` and `sbatch` are visible, select the scheduler explicitly. If neither is visible, load the site environment before resuming.
+
+Put only the settings you need in **`scheduler.local.sh`**. This file is private and can be edited before `--resume`. The example values below are placeholders.
+
+```bash
+FLEET_SCHEDULER=pbs
+FLEET_ACCOUNT=your_account
+FLEET_QUEUE=your_queue
+FLEET_WALLTIME=00:10:00
+# FLEET_PBS_ARGS=(-P your_project)
+# FLEET_SLURM_ARGS=(--constraint=cpu --qos=normal)
+```
+
+For Slurm use `FLEET_SCHEDULER=slurm` and put the partition in `FLEET_QUEUE` if required. After a rejection, inspect the private error file printed by the command. An ambiguous reply is left for queue inspection to avoid submitting a duplicate.
+
+For compiler or module choices, use **`site.local.sh`** before starting the trial. A different GCC path and a site-specific minimum are optional. For example, set `FLEET_GCC=/opt/gcc/bin/gcc` and `FLEET_GCC_MIN=11` if that is your site's choice. Supply `MPICC=cc` if the Cray wrapper is preferred. Keep any needed module setup here so batch workers can load it too. The three private settings files stay out of Git.
+
+For an existing saved trial that you only want to import, use the next section. For manual testing, [run the login comparison](#run-on-a-new-system) and [application checks](#run-one-application-image-across-sites) separately.
 
 ## Continue an existing three-way comparison
 
@@ -193,6 +251,8 @@ Where HTTPS is permitted, `./fleet app site01 rpm https` also downloads the pinn
 
 **MPI.** The launcher comes from the site. The Python interpreter and mpi4py come from the SIF. If required, set `SRUN_MPI` to the site's Slurm plugin, `MPI_BINDS` to comma-separated `/host/path:/image/path:ro` entries and `MPI_LIBDIRS` to colon-separated in-image library paths in `portable.local.sh`. A site-specific `MPI_LAUNCHER` can select a two-rank launcher or wrapper. Check [MPI and process manager compatibility](https://apptainer.org/docs/user/main/mpi.html). UCX and libfabric cannot make unrelated MPI implementations interchangeable. Treat [HPE SUPS](https://cpe.ext.hpe.com/docs/latest/sups/docs/user/cray-mpich.html) as a separate programming environment from the host OS. Verify the supported launch method and libraries on each system.
 
+The automatic workflow reads `portable.local.sh` and submits both jobs for you. The allocation commands below are for manual testing only.
+
 From the kit directory, request **one allocation at a time**. These Slurm examples use the default account and partition and run the command in that allocation.
 
 ```bash
@@ -215,7 +275,7 @@ Keep the generic kit in your internal GitLab. Distribute the same reviewed revis
 
 1. On a connected staging host run `./check fetch --seccomp --python`. Add `--go` if using the staged Go option. Transfer the verified source archives and pinned wheels to each kit's `dist/`.
 2. For EPEL 9 x86_64 stage `apptainer-1.6.1-1.el9.x86_64.rpm` and `RPM-GPG-KEY-EPEL-9` in `dist/` or set `FLEET_RPM_DIR` to their directory. For another channel use the local RPM and digest settings above.
-3. Set `export FLEET_OFFLINE=1` before `./fleet run site02` to use staged inputs. It skips the automatic source and EPEL downloads and disables the optional HTTPS test. This setting applies to the fleet workflow. Standalone `./check fetch` is an explicit download command. File-only reporting remains available everywhere.
+3. Set `export FLEET_OFFLINE=1` before `./fleet auto site02` or `./fleet run site02` to use staged inputs. It skips the automatic source, package and wheel downloads and disables the optional HTTPS test. For automatic fallback on x86_64 include `--go --squashfuse` in the staging command. Standalone `./check fetch` is an explicit download command. File-only reporting remains available everywhere.
 
 ## Why the upgrade became difficult
 

@@ -11,6 +11,7 @@ cp scripts/{release,build,compare,runtime,rpm}.sh "$ROOT/scripts/"
 cp discovery/{rpm,native,lane}.sh "$ROOT/discovery/"
 cd "$ROOT"
 export ROOT PATH=$ROOT/bin:$PATH WORK=$ROOT/work REQUIRE_HOST_FIPS=1 BUILD_TMPDIR=$ROOT
+unset FLEET_GO_READER USE_STAGED_GO
 session=$WORK/session
 mkdir -p "$session"/{system,rpm,build}
 export SYSTEM_APPTAINER=$ROOT/site/bin/apptainer FLEET_BUILD_WORK=$session/source
@@ -132,6 +133,13 @@ for runtime in rpm system build; do
 done
 run system PASS ok no-go
 grep -Fxq $'provider\tunknown' "$receipt"
+mkdir -p "$FLEET_BUILD_WORK/toolchain/bin"
+sed '/!= no-go/d' bin/go > "$FLEET_BUILD_WORK/toolchain/bin/go"
+chmod 700 "$FLEET_BUILD_WORK/toolchain/bin/go"
+for runtime in system rpm build; do
+    FLEET_GO_READER=$FLEET_BUILD_WORK/toolchain run "$runtime" PASS ok no-go
+    grep -Fxq $'provider\tredhat-native-auto' "$receipt"
+done
 run build FAIL smoke fail
 FLEET_IMAGE_SHA256=$(cut -d' ' -f1 "$FLEET_IMAGE.sha256")
 FLEET_IMAGE_KIND=external run build PASS ok

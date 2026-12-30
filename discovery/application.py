@@ -116,6 +116,8 @@ def interpret(row, log, rc):
     expected = {"driver"} if row["overlay"] == "driver" else {"auto", "site"}
     stage = row["stage"]
     nodes, ranks, total = COUNTS[stage]
+    if row.get("scope") == "smoke":
+        ranks = total = 0
     marker = "PORTABLE_RESULT=PASS stage={} sif_sha256={} nodes={} ranks={} sum={}".format(
         stage, row["sif_sha256"], nodes, ranks, total)
     lines = log.splitlines()
@@ -142,11 +144,14 @@ def run(site, role, stage):
     expected = os.environ.get("RESEARCH_SHA256", "")
     require(re.fullmatch(HASH, expected), "Supply the trusted RESEARCH_SHA256 for your common SIF")
     row = dict(schema=fleet["APPLICATION"], site=site, utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+               scope=os.environ.get("FLEET_TEST_SCOPE", "portable"),
                parent_sha256=digest(record), role=role, cli_sha256=cli, sif_sha256=expected, stage=stage,
                result="BLOCKED", reason="Runtime selection failed", nodes=0, ranks=0, sum=0,
                test_sha256=test_digest(), overlay=overlay, host_fips="unknown", mpi_family="unknown",
                **platform_fields())
     trial = Path(tempfile.mkdtemp(prefix="application.", dir=str(work)))
+    if row["scope"] != "portable" and stage in ("one", "two"):
+        require(record["images"][0]["sha256"] == expected, "Compute control differs from login control")
     if stage == "https":
         row["wheel_source"] = "site mirror" if os.environ.get("PORTABLE_WHEEL_URL") else "public"
     log = trial / "run.log"
@@ -164,6 +169,17 @@ def run(site, role, stage):
         env = dict(os.environ, APP=str(app), ROOT=str(ROOT), WORK=str(trial), SIF=str(image),
                    SIF_SHA256=expected, OVERLAY_MODE=mode, EXPECTED_APP_SHA256=cli,
                    EXPECTED_STARTER_SHA256=starter)
+        if row["scope"] == "control" and stage in ("one", "two"):
+            row["reason"] = "Local MPI probe missing or changed"
+            source = Path(os.environ["FLEET_LOCAL_MPI"])
+            check = sha(source)
+            require(check == os.environ["FLEET_LOCAL_MPI_SHA"], row["reason"])
+            (trial / "mpi").mkdir()
+            binary = trial / "mpi/proof"
+            shutil.copy2(source, binary)
+            require(sha(binary) == check, row["reason"])
+            (trial / "mpi.sha256").write_text(check + "  " + str(binary) + "\n")
+            row["mpi_probe_sha256"] = check
         row["reason"] = "Workload could not start"
         with log.open("xb") as output:
             rc = subprocess.call(["bash", "discovery/portable.sh", stage], cwd=str(ROOT), env=env,

@@ -29,6 +29,11 @@ esac
 [[ $APP == /* && -x $APP && ! -u $APP && ! -g $APP && $SIF == /* && $SIF_SHA256 =~ ^[a-f0-9]{64}$ ]] ||
     die "Expected a verified CLI and pinned application SIF."
 host_policy
+if [[ -n ${FLEET_HELPER_DIR:-} ]]; then
+    sha256sum --quiet -c "$FLEET_HELPER_DIR/squashfuse.sha256"
+    export PATH=$FLEET_HELPER_DIR/squashfuse/bin:$PATH
+fi
+if [[ -n ${BUILD_TMPDIR:-} ]]; then prepare_build_tmp; fi
 verify "$SIF" "$SIF_SHA256"
 app_sha=$(digest "$APP")
 [[ $app_sha == "${EXPECTED_APP_SHA256:-$app_sha}" ]] || die "CLI digest differs from the selected runtime."
@@ -75,10 +80,12 @@ if [[ $stage == python || $stage == https ]]; then
     fi
 else
     ranks=2 sum=3
+    scope=${FLEET_TEST_SCOPE:-portable}
+    if [[ $scope == smoke ]]; then ranks=0 sum=0; fi
     probe_sha=$(digest "$probe")
     printf 'mpi_input_sha256=%s\n' "$probe_sha"
     printf '%s\0' "$SIF_SHA256" "$app_sha" "$starter_sha" "$probe_sha" "$RPM_OVERLAY_MODE" \
-        "${MPI_BINDS:-}" "${MPI_LIBDIRS:-}" > "$scratch/profile"
+        "${MPI_BINDS:-}" "${MPI_LIBDIRS:-}" "$scope" "${FLEET_LOCAL_MPI_SHA:-}" > "$scratch/profile"
     profile=$(digest "$scratch/profile")
     if [[ ${2:-} == rank ]]; then
         [[ $profile == "$3" ]] || die "Rank image, runtime, script or MPI configuration changed."
@@ -97,6 +104,21 @@ else
             [[ $MPI_LIBDIRS =~ ^/[A-Za-z0-9_./+-]+(:/[A-Za-z0-9_./+-]+)*$ ]] || die "Invalid MPI_LIBDIRS."
             export APPTAINERENV_LD_LIBRARY_PATH=$MPI_LIBDIRS
         fi
+        if [[ $scope == smoke || $scope == control ]]; then
+            IMAGE=$SIF
+            if [[ ${FLEET_IMAGE_KIND:-} == plain ]]; then
+                SIF=''
+                IMAGE_MANIFEST=$scratch/image.sha256
+                printf '%s  %s\n' "$SIF_SHA256" "$IMAGE" > "$IMAGE_MANIFEST"
+            fi
+            if [[ $scope == smoke ]]; then
+                container_test smoke 0 "$SIF_SHA256"
+            else
+                verify "$WORK/mpi/proof" "$FLEET_LOCAL_MPI_SHA"
+                container_test mpi "$nodes" "$SIF_SHA256"
+            fi
+            exit
+        fi
         runtime_helpers
         configure_exec "$scratch"
         # Keep the scheduler's PMI and fabric environment. Isolate Python imports.
@@ -106,10 +128,20 @@ else
     fi
     mpi_launcher "$nodes"
     "${launcher[@]}" bash "$ROOT/discovery/portable.sh" "$stage" rank "$profile" | tee "$scratch/mpi.log"
-    for rank in 0 1; do
-        [[ $(grep -c "PORTABLE_RANK=$rank nodes=$nodes size=2 sum=3$" "$scratch/mpi.log") == 1 ]] ||
-            die "Expected one completed collective on each of two ranks."
-    done
+    if [[ $scope == smoke || $scope == control ]]; then
+        awk -v expected="$nodes" '/Writable bind round trip passed on / {seen[$NF]=1; count++}
+            END {exit !(count==2 && length(seen)==expected)}' "$scratch/mpi.log" ||
+            die "Incorrect compute placement or missing bind response."
+        if [[ $scope == control ]]; then
+            [[ $(grep -Ec "MPI_RESULT=PASS expected_nodes=$nodes actual_nodes=$nodes hosts=[^ ]+ sum=3$" "$scratch/mpi.log") == 1 ]] ||
+                die "Missing host-built MPI collective."
+        fi
+    else
+        for rank in 0 1; do
+            [[ $(grep -c "PORTABLE_RANK=$rank nodes=$nodes size=2 sum=3$" "$scratch/mpi.log") == 1 ]] ||
+                die "Expected one completed collective on each of two ranks."
+        done
+    fi
     verify "$probe" "$probe_sha"
 fi
 verify "$SIF" "$SIF_SHA256"
