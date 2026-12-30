@@ -10,7 +10,7 @@
 
 The kit uses no sudo and changes no system packages. Use **one alias per real system** throughout. Keep the same alias when you rerun a system. The GitHub examples are for the connected proof of concept. For internal GitLab and staged inputs, use [the internal workflow](#use-an-internal-copy).
 
-Already have a proof image? [Check the system Apptainer for fuse2fs and gocryptfs messages](#quick-squashfs-check) without starting a fleet run.
+For a quick check, [see which RPM supplies each helper](#which-rpm-supplies-the-helpers) or [run an existing SquashFS image](#quick-squashfs-check). Both are separate from the fleet run.
 
 ## Start here for an automatic run
 
@@ -389,6 +389,50 @@ Keep the generic kit in your internal GitLab. Distribute the same reviewed revis
 1. On a connected staging host run `./check fetch --seccomp --python`. Add `--go` if using the staged Go option. Transfer the verified source archives and pinned wheels to each kit's `dist/`.
 2. For EPEL 9 x86_64 stage `apptainer-1.6.1-1.el9.x86_64.rpm` and `RPM-GPG-KEY-EPEL-9` in `dist/` or set `FLEET_RPM_DIR` to their directory. For another channel use the local RPM and digest settings above.
 3. Set `export FLEET_OFFLINE=1` before `./fleet auto site02` or `./fleet run site02` to use staged inputs. It skips the automatic source, package and wheel downloads and disables the optional HTTPS test. For automatic fallback on x86_64 include `--go --squashfuse` in the staging command. Standalone `./check fetch` is an explicit download command. File-only reporting remains available everywhere.
+
+## Which RPM supplies the helpers
+
+Paste this into Bash on any RPM system, even without a kit checkout or an image. Use the same modules as the user running the container. It checks the active executable and the local RPM database. It does not install anything or run a container.
+
+```bash
+(
+  export LC_ALL=C
+  app=${SYSTEM_APPTAINER:-$(type -P apptainer)}
+  [[ -x "$app" ]] || { echo "No Apptainer found"; exit 1; }
+  exe=$(readlink -f -- "$app") || exit 1
+  ( . /etc/os-release && echo "$PRETTY_NAME  $(uname -m)" )
+  echo "Active CLI = $exe"
+  "$app" version || echo "CLI failed to start"
+  printf 'Kernel FIPS flag = '
+  cat /proc/sys/crypto/fips_enabled 2>/dev/null || echo unknown
+  sha256sum -- "$exe"
+  if rpm -qf --qf 'CLI RPM = %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}  Vendor = %{VENDOR}\n' "$exe" 2>/dev/null; then
+    echo "Helper files listed in the CLI RPM"
+    rpm -qlf "$exe" | grep -E '/(gocryptfs|fuse2fs)$' || echo "  none listed"
+  else
+    echo "CLI RPM ownership unknown. This could be a separate installation."
+  fi
+  lib=$("$app" buildcfg LIBEXECDIR 2>/dev/null) || lib=
+  for h in gocryptfs fuse2fs; do
+    echo "--- $h ---"
+    for where in bundled PATH; do
+      if [[ $where == bundled ]]; then
+        [[ $lib == /* ]] || { echo "bundled = unknown"; continue; }
+        path="$lib/apptainer/bin/$h"
+      else
+        path=$(type -P "$h") || path=
+      fi
+      [[ -x $path ]] || { echo "$where = absent"; continue; }
+      echo "$where = $path"
+      rpm -qf "$path" || echo "RPM owner unknown"
+    done
+  done
+)
+```
+
+**Read the CLI RPM file list first.** A matching entry means that RPM ships the helper. If the helper appears only on PATH, the package printed under its path tells you who supplies it. A separate package can provide it even when `bundled = absent`. An unowned CLI may coexist with a different installed RPM. Compare the OS, CLI RPM release, vendor and executable SHA-256 between hosts.
+
+These are file locations. Apptainer's configured search path can differ. Neither a file on disk nor silence at startup proves that the site supports encrypted mounts. For ordinary execution, use the next check.
 
 ## Quick SquashFS check
 
