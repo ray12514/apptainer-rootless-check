@@ -64,7 +64,16 @@ PYTHON
     touch "$dir/proof/portable_mpi.py"
     install -m644 "$ROOT/discovery/portable_mpi.py" "$dir/opt/portable_mpi.py"
     install -m644 "$bundle/inputs.sha256" "$dir/opt/inputs.sha256"
-    LD_LIBRARY_PATH="$dir/opt/mpich/lib" "$dir/opt/python/bin/python3" -I -B - <<'PY'
+    if [[ ${FLEET_MPI_MODE:-observe} == defer ]]; then
+        # Stage the same pinned wheels without loading the MPI runtime.
+        "$dir/opt/python/bin/python3" -I -B - <<'PY'
+import importlib.metadata, ssl, sys
+if sys.version_info[:3] != (3, 11, 18) or importlib.metadata.version("mpi4py") != "4.1.2":
+    raise SystemExit("Unexpected application packages")
+print(sys.version, ssl.OPENSSL_VERSION, "MPI execution deferred")
+PY
+    else
+        LD_LIBRARY_PATH="$dir/opt/mpich/lib" "$dir/opt/python/bin/python3" -I -B - <<'PY'
 import mpi4py, ssl, sys
 mpi4py.rc.initialize = False
 from mpi4py import MPI
@@ -73,6 +82,7 @@ if (sys.version_info[:3] != (3, 11, 18) or mpi4py.__version__ != "4.1.2"
         or MPI.get_vendor() != ("MPICH", (4, 1, 3))):
     raise SystemExit("Unexpected common application stack")
 PY
+    fi
     umask 077
     if [[ -n $builder_libs ]]; then export LD_LIBRARY_PATH=$builder_libs; fi
     cd "$scratch"

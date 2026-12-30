@@ -66,9 +66,15 @@ with tempfile.TemporaryDirectory() as tmp:
         for stage in ("python", "one", "two"):
             app = dict(schema=kit["APPLICATION"], site=name, parent_sha256=parent, result="PASS",
                        role="rpm", stage=stage, utc="2026-03-13T10:00:00Z", overlay="default",
+                       mpi_target="cray", hash_fips="0", tls_fips="unknown", sha256_test="PASS",
+                       tls_context="PASS", image_go="PASS", openssl="3.5.10",
                        cli_sha256=lane["sha256"], sif_sha256="4" * 64, test_sha256="5" * 64,
                        host_fips="1", ca_sha256="6" * 64, nodes=2 if stage == "two" else 1,
                        ranks=0 if stage == "python" else 2, sum=0 if stage == "python" else 3)
+            if stage != "python":
+                app.update(collective="PASS", launcher="slurm-cray_shasta",
+                           rank_stack=[[rank, "cray-mpich", "host", "host", "7"*64, "8"*64, "gnu", "abi"]
+                                       for rank in ("0", "1")])
             add(app)
     page = generate()
     assert "Cross-site evidence on 2 of 2 sites" in page and "2026-03-12" in page
@@ -76,6 +82,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "UNTESTED" in page and "sles 15.7" in page and "1.6.1 PASS" in page
     assert "on 2 of 2 listed sites" in (out / "SUMMARY.md").read_text()
     assert "Application attempts" in (out / "REPORT.md").read_text()
+    assert "matched both ranks in 4 of 4" in page and "at least one off in 6" in page
+    for field in ("Which MPI actually ran", "Runtime libraries by compute rank", "libfabric mapped",
+                  "slurm-cray_shasta", "cray-mpich", "7"*64, "8"*64, "Hash FIPS", "TLS FIPS", "3.5.10"):
+        assert field in page, field
     add(dict(app, utc="2026-03-14T10:00:00Z", result="FAIL", nodes=0, ranks=0, sum=0, reason="rank missing"))
     page = generate()
     assert "Cross-site testing remains open" in page and "rank missing" in page

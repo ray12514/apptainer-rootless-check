@@ -38,6 +38,8 @@ if [[ $* == *job-one.sh ]]; then echo 19.pbs; else echo 20.pbs; fi
 SH
 echo '#!/bin/bash' > bin/mpicc
 cat >> bin/mpicc <<'SH'
+set -eu
+if [[ $1 == -E ]]; then echo 'FLEET_FRONTEND GCC 13 2 0'; exit 0; fi
 while [[ $1 != -o ]]; do shift; done
 cp /bin/true "$2"
 SH
@@ -83,6 +85,10 @@ if [[ $1 != system ]]; then
     mkdir -p "$(dirname "$app")"
     cp /bin/true "$app"
 fi
+if [[ $1 == build ]]; then
+    cp /bin/true "$s/source/fips-check"
+    sha256sum "$s/source/fips-check" > "$s/source/installation.sha256"
+fi
 echo plain > "$FLEET_IMAGE"
 sha256sum "$FLEET_IMAGE" > "$FLEET_IMAGE.sha256"
 digest=$(cut -d' ' -f1 "$FLEET_IMAGE.sha256")
@@ -97,11 +103,28 @@ SH
 cat > discovery/portable.sh <<'SH'
 set -eu
 echo "host_fips=1 require_host_fips=1"
+if [[ $FLEET_TEST_SCOPE == portable ]]; then
+    [[ -x $FLEET_PROBE && $FLEET_PROBE_SHA == "$(sha256sum "$FLEET_PROBE" | cut -d' ' -f1)" ]]
+    if [[ $FLEET_MPI_MODE == bundled && $1 != python ]]; then
+        for rank in 0 1; do
+            printf 'RANK_STACK rank=%s family=mpich mpi=bundled fabric=unknown mpi_sha=%s fabric_sha=unknown pe=unknown module=unknown\n' "$rank" "$SIF_SHA256"
+        done
+    fi
+fi
 n=1 r=0 t=0
 if [[ $1 == python ]]; then echo "CA bundle SHA-256 $SIF_SHA256"
 else
     if [[ $1 == two ]]; then n=2; fi
-    if [[ $FLEET_TEST_SCOPE != smoke ]]; then r=2 t=3; fi
+    if [[ $FLEET_TEST_SCOPE == nonmpi ]]; then
+        [[ $FLEET_MPI_MODE == defer && -x $FLEET_PROBE ]]
+        echo "NONMPI_LAUNCH=pbsdsh"
+        echo "CA bundle SHA-256 $SIF_SHA256"
+        echo "CA bundle SHA-256 $SIF_SHA256"
+        for i in 0 1; do
+            echo "PYTHON_FIPS openssl=3.5.10 enabled=unknown sha256=PASS tls=PASS ca=PASS hashlib_fips=0"
+            echo IMAGE_GO_CONTROL=PASS
+        done
+    elif [[ $FLEET_TEST_SCOPE != smoke ]]; then r=2 t=3; fi
     if [[ $FLEET_TEST_SCOPE == control ]]; then sha256sum -c "$WORK/mpi.sha256"; fi
 fi
 echo "PORTABLE_RESULT=PASS stage=$1 sif_sha256=$SIF_SHA256 nodes=$n ranks=$r sum=$t"
@@ -109,6 +132,8 @@ SH
 run() { ./fleet "$@" >> transcript 2>&1; }
 run auto first --plan
 grep -q 'Scheduler ambiguous' transcript
+grep -q 'MPI target=observe' transcript
+grep -q 'Login inventory only' transcript
 [[ ! -f checks && ! -f calls ]]
 echo 'FLEET_SCHEDULER=slurm' > scheduler.local.sh
 if run auto first; then exit 1; fi
@@ -172,10 +197,22 @@ run auto builder --build-image --login-only
 [[ $(wc -l < calls) == 5 && -f dist/$PIP_WHEEL && -f dist/$IDNA_WHEEL ]]
 s=$tmp/work/$(<work/auto-builder.current)
 [[ $(<"$s/common.sha256") == "$COMMON_SHA256" && ! -e $s/local ]]
-run auto receiver --use-image
+FLEET_MPI_MODE=bundled run auto receiver --use-image
 s=$tmp/work/$(<work/auto-receiver.current)
-[[ $(<"$s/common.sha256") == "$COMMON_SHA256" && ! -e $s/local ]]
+[[ $(<"$s/common.sha256") == "$COMMON_SHA256" && ! -e $s/local && $(<"$s/mpi-mode") == bundled ]]
 for job in one two; do PBS_JOBID=19.pbs bash "$s/job-$job.sh" >> transcript 2>&1; done
+grep -q 'bundled | PASS | mpich | bundled' fleet-results/SUMMARY.md
+grep -q 'Bound Go controls' fleet-results/REPORT.md
+run auto independent --build-image --no-mpi --login-only
+s=$tmp/work/$(<work/auto-independent.current)
+[[ $(<"$s/mpi-mode") == defer && ! -e $s/mpi-login && ! -e $s/one.id ]]
+run auto independent --resume
+for job in one two; do PBS_JOBID=19.pbs bash "$s/job-$job.sh" >> transcript 2>&1; done
+grep -q 'Compute Python without MPI' fleet-results/SUMMARY.md
+grep -q 'Compiler and programming environment' fleet-results/SUMMARY.md
+grep -q 'MPI remains deferred' fleet-results/REPORT.html
+grep -q 'independent | rpm | .* | PASS | PASS |' fleet-results/SUMMARY.md
+[[ $(<"$s/one.state") == PASS && $(<"$s/two.state") == PASS ]]
 if COMMON_SHA256=$(digest dist/fixture) run auto mismatch --use-image; then exit 1; fi
 echo corrupted >> dist/common/portable.sif
 if run auto builder --resume; then exit 1; fi
@@ -184,6 +221,6 @@ if run auto corrupt --use-image; then exit 1; fi
 echo 'second line' >> dist/common/portable.sif.sha256
 if run auto malformed --use-image; then exit 1; fi
 grep -q 'Invalid application checksum file' transcript
-[[ $(wc -l < calls) == 7 && $(grep -cx python-image checks) == 1 ]]
+[[ $(wc -l < calls) == 9 && $(grep -cx python-image checks) == 1 ]]
 echo 'PASS common image reuse, offline test wheels, worker selection and failure gates'
 echo 'PASS automatic site flow, staging decisions, both workers, evidence, rejection recovery and input drift'

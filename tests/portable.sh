@@ -7,11 +7,12 @@ ROOT=$(mktemp -d)
 trap 'rm -rf -- "$ROOT"' EXIT
 mkdir "$ROOT"/{scripts,discovery,bin,dist,src,work} "$ROOT/bin/apptainer" "$ROOT/bin/apptainer/bin"
 cp scripts/{release,mpi,python,runtime}.sh "$ROOT/scripts/"
-cp discovery/portable{.sh,_mpi.py} discovery/mirror.py "$ROOT/discovery/"
+cp discovery/portable{.sh,_mpi.py} discovery/{mirror,stack,fips_probe}.py "$ROOT/discovery/"
 cp src/python_check.py "$ROOT/src/"
 cd "$ROOT"
 unset SLURM_JOB_ID PBS_JOBID MPI_BINDS MPI_LIBDIRS MPI_LAUNCHER SRUN_MPI
 unset EXPECTED_APP_SHA256 EXPECTED_STARTER_SHA256 PORTABLE_WHEEL_URL
+unset FLEET_PROBE FLEET_PROBE_SHA FLEET_MPI_MODE
 unset FLEET_HELPER_DIR FLEET_TEST_SCOPE FLEET_LOCAL_MPI_SHA FLEET_IMAGE_KIND FIX
 export ROOT WORK=$ROOT/work APP=$ROOT/bin/app REQUIRE_HOST_FIPS=1 OVERLAY_MODE=auto
 export BUILD_TMPDIR=$WORK PROOF_OPENSSL=0
@@ -29,7 +30,7 @@ readlink() {
     if [[ $1 == /proc/self/ns/* ]]; then echo fixture; else command readlink "$@"; fi
 }
 hostname() {
-    if [[ ${FLEET_TEST_SCOPE:-} =~ ^(smoke|control)$ ]]; then echo "worker-$((RANK % HOSTS))"
+    if [[ ${FLEET_TEST_SCOPE:-} =~ ^(smoke|control|nonmpi)$ ]]; then echo "worker-$((RANK % HOSTS))"
     else command hostname "$@"; fi
 }
 SH
@@ -59,6 +60,10 @@ cat > bin/app <<'SH'
 #!/usr/bin/env bash
 set -eu
 [[ $TMPDIR == "$WORK" ]]
+if [[ ${FLEET_MPI_MODE:-} == defer ]]; then
+    [[ -z ${MPI_BINDS:-}${MPI_LIBDIRS:-}${APPTAINERENV_LD_LIBRARY_PATH:-} ]] || exit 1
+    [[ $* != *portable_mpi.py* && $* != *"$WORK/mpi:/mpi:ro"* && $* != *" /proof/python_check.py python-online" ]] || exit 1
+fi
 case "$*" in
     "buildcfg APPTAINER_SUID_INSTALL") echo 0 ;;
     "buildcfg LIBEXECDIR") echo "$ROOT/bin" ;;
@@ -77,6 +82,11 @@ case "$*" in
             bash "$WORK/mpi/proof" "$7" "$9"
         fi
         if [[ ${FIX:-} != bad-bind || $RANK != 1 ]]; then cp "$WORK/$5/input" "$WORK/$5/output"; fi ;;
+    *" /proof/check")
+        [[ $* == *"--cleanenv"* && $* == *"/go:/proof:ro"* ]]
+        if [[ ${FIX:-} == go-error ]]; then exit 33; fi
+        if [[ ${FIX:-} == go-disabled ]]; then echo 'go_fips_enabled=false module=v1.0.0'; exit 1; fi
+        echo 'go_fips_enabled=true module=v1.0.0 sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' ;;
     *" /proof/mirror.py")
         [[ $* == *"--cleanenv"* && $* == *"$CA_BUNDLE:/proof/ca.pem:ro"* && $* == *"$SIF python3 -I -S "* ]]
         [[ $* != *"internal.invalid"* && -z ${PORTABLE_WHEEL_URL+x} ]]
@@ -87,11 +97,15 @@ case "$*" in
         echo "idna=test import=/proof/packages/idna/__init__.py uid=$UID" ;;
     *"python_check.py "*)
         [[ $* == *"--cleanenv"* && $* == *"$CA_BUNDLE:/proof/ca.pem:ro"* && $* == *"$SIF python3 -I -S "* ]]
+        if [[ ${FIX:-} == no-python && ${RANK:-} == 1 ]]; then exit 3; fi
+        echo 'PYTHON_FIPS openssl=3.5.10 enabled=unknown sha256=PASS tls=PASS ca=PASS hashlib_fips=0'
         if [[ $* == *"python-online" && ${FIX:-} != tls ]]; then echo "Verified HTTPS download from files.pythonhosted.org"; fi
         echo "idna=test import=/proof/packages/idna/__init__.py uid=$UID" ;;
     *)
-        [[ $* == *"--userns"* && $* == *"portable_mpi.py:ro $SIF python3 -I -B "* ]]
-        if [[ -n ${MPI_BINDS:-} ]]; then [[ $* == *"$MPI_BINDS"* && $APPTAINERENV_LD_LIBRARY_PATH == "$MPI_LIBDIRS" ]]; fi
+        [[ $* == *"--userns"* && $* == *"/rank:/proof:ro $SIF python3 -I -B "* ]]
+        if [[ ${FLEET_MPI_MODE:-} == bundled ]]; then
+            [[ $APPTAINERENV_MPI4PY_LIBMPI == /opt/mpich/lib/libmpi.so.12 && $APPTAINERENV_LD_LIBRARY_PATH == /opt/mpich/lib ]]
+        elif [[ -n ${MPI_BINDS:-} ]]; then [[ $* == *"$MPI_BINDS"* && $APPTAINERENV_LD_LIBRARY_PATH == "$MPI_LIBDIRS" ]]; fi
         if [[ ${FIX:-} == missing ]]; then exit 127; fi
         while [[ $1 != /proof/portable_mpi.py ]]; do shift; done
         shift
@@ -102,8 +116,33 @@ cp bin/app bin/apptainer/bin/starter
 cat > bin/launch <<'SH'
 #!/usr/bin/env bash
 set -eu
+if [[ ${FLEET_MPI_MODE:-} == defer ]]; then
+    if [[ $0 == */srun ]]; then
+        [[ $1 == --mpi=none && $2 == --kill-on-bad-exit=1 && $3 == -N && $5 == -n && $6 == 2 ]]
+        [[ $7 == "--ntasks-per-node=$((2/$4))" ]]
+        shift 7
+    else
+        [[ $0 == */pbsdsh && $1 == -c && $2 == 2 && $3 == -- ]]
+        shift 3
+    fi
+    for task in 0 1; do
+        if [[ $task == 1 && ${FIX:-} == only-one ]]; then exit 0; fi
+        if [[ ${FIX:-} == duplicate ]]; then task=0; fi
+        if [[ $0 == */srun ]]; then
+            RANK=$task SLURM_PROCID=$task "$@"
+        else
+            # Simulate PBS giving tasks only their initial job environment and
+            # returning success even when one task reports an error.
+            env -i PATH="$PATH" PBS_JOBID="$PBS_JOBID" PBS_TASKNUM="000000A$task" RANK=$task \
+                HOSTS="$HOSTS" FIX="${FIX:-}" "$@" >/dev/null 2>&1 || :
+        fi
+    done
+    exit
+fi
 if [[ $0 == */srun ]]; then
-    [[ $* == *"--mpi=fixture"* ]]
+    if [[ $* == --mpi=list ]]; then echo "  pmi2"; exit; fi
+    if [[ ${FLEET_MPI_MODE:-} == bundled ]]; then [[ $* == *"--mpi=pmi2"* ]]
+    else [[ $* == *"--mpi=fixture"* ]]; fi
     while [[ $1 != bash ]]; do shift; done
 fi
 RANK=0 "$@"
@@ -113,7 +152,8 @@ if [[ ${FIX:-} == profile ]]; then export MPI_LIBDIRS=/mismatch; fi
 if [[ ${FIX:-} == duplicate ]]; then RANK=0 "$@"; else RANK=1 "$@"; fi
 SH
 cp bin/launch bin/srun
-chmod +x bin/{launch,srun,app,apptainer/bin/starter}
+cp bin/launch bin/pbsdsh
+chmod +x bin/{launch,srun,pbsdsh,app,apptainer/bin/starter}
 pass() {
     bash discovery/portable.sh "$1" > "$WORK/log"
     [[ $(tail -1 "$WORK/log") == "PORTABLE_RESULT=PASS stage=$1 sif_sha256=$SIF_SHA256 nodes=$2 ranks=$3 sum=$4" ]]
@@ -124,6 +164,16 @@ reject() {
     fi
 }
 pass python 1 0 0
+export FLEET_PROBE=$ROOT/bin/app FLEET_PROBE_SHA
+FLEET_PROBE_SHA=$(digest "$FLEET_PROBE")
+pass python 1 0 0
+grep -Fxq 'IMAGE_GO_CONTROL=PASS' "$WORK/log"
+FIX=go-error pass python 1 0 0
+grep -Fxq 'IMAGE_GO_CONTROL=BLOCKED' "$WORK/log"
+FIX=go-disabled pass python 1 0 0
+grep -Fxq 'IMAGE_GO_CONTROL=FAIL' "$WORK/log"
+FLEET_PROBE_SHA=$SIF_SHA256 reject python
+unset FLEET_PROBE FLEET_PROBE_SHA
 pass https 1 0 0
 FIX=tls reject https
 export PORTABLE_WHEEL_URL=https://internal.invalid/wheels/$IDNA_WHEEL
@@ -152,6 +202,8 @@ for bad in singleton sum missing changed profile duplicate; do FIX=$bad reject t
 MPI_BINDS=/host/mpi:/mpi:rw reject two
 unset PBS_JOBID MPI_LAUNCHER
 SLURM_JOB_ID=fixture SRUN_MPI=fixture pass two 2 2 3
+SLURM_JOB_ID=fixture FLEET_MPI_MODE=bundled pass two 2 2 3
+grep -Fxq 'MPI_LAUNCH=slurm-pmi2' "$WORK/log"
 echo 'PASS portable Python and MPI dispatch, policy, rank, placement and digest checks'
 
 export SLURM_JOB_ID=fixture SRUN_MPI=fixture FLEET_TEST_SCOPE=smoke FLEET_IMAGE_KIND=plain
@@ -195,3 +247,36 @@ done
 FLEET_LOCAL_MPI_SHA=$SIF_SHA256 reject two
 grep -Fq "SHA-256 mismatch for $WORK/mpi/proof" "$WORK/log"
 echo 'PASS host-bound MPI probe identity, collective and placement guards'
+
+export FLEET_MPI_MODE=defer MPI_LAUNCHER=/missing-launcher SRUN_MPI=invalid
+export MPI_BINDS=invalid MPI_LIBDIRS=invalid APPTAINERENV_LD_LIBRARY_PATH=/invalid
+export FLEET_PROBE=$ROOT/bin/app FLEET_PROBE_SHA
+FLEET_PROBE_SHA=$(digest "$FLEET_PROBE")
+reject one # A control collective must never run in defer mode.
+for scheduler in slurm-none pbsdsh; do
+    if [[ $scheduler == pbsdsh ]]; then unset SLURM_JOB_ID; export PBS_JOBID=fixture; fi
+    for scope in smoke nonmpi; do
+        export FLEET_TEST_SCOPE=$scope
+        HOSTS=1 pass one 1 0 0
+        pass two 2 0 0
+        grep -Fxq "NONMPI_LAUNCH=$scheduler" "$WORK/log"
+        [[ $(grep -c '^NONMPI_TASK ' "$WORK/log") == 2 ]]
+        [[ $(grep -c '^PORTABLE_RESULT=' "$WORK/log") == 1 ]]
+        if grep -Eq '^(MPI_LAUNCH|MPI_LIBRARY|PORTABLE_RANK|MPI_RESULT)' "$WORK/log"; then exit 1; fi
+        if [[ $scope == nonmpi ]]; then
+            [[ $(grep -c '^IMAGE_GO_CONTROL=PASS$' "$WORK/log") == 2 ]]
+            [[ $(grep -c '^PYTHON_FIPS ' "$WORK/log") == 2 ]]
+            [[ $(grep -c '^CA bundle SHA-256 ' "$WORK/log") == 2 ]]
+            [[ $(grep -c '^idna=test ' "$WORK/log") == 2 ]]
+            FIX=no-python reject two
+        else
+            [[ $(grep -c '^Writable bind round trip passed' "$WORK/log") == 2 ]]
+            FIX=bad-bind reject two
+        fi
+        HOSTS=1 FIX=duplicate reject one
+        FIX=only-one reject two
+        HOSTS=1 reject two
+        reject one
+    done
+done
+echo 'PASS deferred Slurm and PBS shell and offline Python tasks, identity and host placement'

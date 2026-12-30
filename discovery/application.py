@@ -18,6 +18,7 @@ ROOT, OUT, HASH = fleet["ROOT"], fleet["OUT"], fleet["HASH"]
 require, digest = fleet["require"], fleet["digest"]
 COUNTS = {"python": (1, 0, 0), "https": (1, 0, 0), "one": (1, 2, 3), "two": (2, 2, 3)}
 CODE = ("discovery/portable.sh", "discovery/portable_mpi.py", "discovery/mirror.py", "scripts/build.sh",
+        "discovery/stack.py", "discovery/fips_probe.py",
         "scripts/runtime.sh", "scripts/mpi.sh", "scripts/python.sh", "scripts/release.sh",
         "src/python_check.py")
 
@@ -32,7 +33,9 @@ def sha(path):
 
 
 def test_digest():
-    return digest({name: sha(ROOT / name) for name in CODE + ("discovery/application.py",)})
+    inputs = {name: sha(ROOT / name) for name in CODE + ("discovery/application.py",)}
+    inputs["mpi_target"] = os.environ.get("FLEET_MPI_MODE", "observe")
+    return digest(inputs)
 
 
 def baseline(site, role):
@@ -91,7 +94,43 @@ def platform_fields():
     return dict(os=distro + " " + release, arch=platform.machine())
 
 
+def observations(row, log):
+    compute = row["stage"] in ("one", "two")
+    count = 2 if compute else 1
+
+    def agree(values):
+        if len(values) != count:
+            return "unknown"
+        return values[0] if len(set(values)) == 1 else "mixed"
+
+    readings = re.findall(
+        r"^PYTHON_FIPS openssl=([0-9.]+|unknown) enabled=([01]|unknown) sha256=(PASS|FAIL) "
+        r"tls=(PASS|FAIL) ca=(PASS|FAIL|SKIP) hashlib_fips=([01]|unknown)$", log, re.M)
+    fields = ("openssl", "tls_fips", "sha256_test", "tls_context", "ca_load", "hash_fips")
+    for index, key in enumerate(fields):
+        row[key] = agree([r[index] for r in readings])
+    go = re.findall(r"^IMAGE_GO_CONTROL=(PASS|FAIL|BLOCKED|UNTESTED)$", log, re.M)
+    row["image_go"] = agree(go)
+    if os.environ.get("FLEET_PROBE_SHA"):
+        row["go_probe_sha256"] = os.environ["FLEET_PROBE_SHA"]
+    if not compute:
+        return
+    if row.get("scope") == "nonmpi":
+        row["launcher"] = fleet["field"](r"^NONMPI_LAUNCH=(slurm-none|pbsdsh)$", log)
+        return
+    row["launcher"] = fleet["field"](r"^MPI_LAUNCH=(custom|mpiexec|slurm-[A-Za-z0-9_+-]{1,40})$", log)
+    stack = re.findall(
+        r"^RANK_STACK rank=([01]) family=([a-z-]+) mpi=([a-z-]+) fabric=([a-z-]+) "
+        r"mpi_sha=([a-f0-9]{64}|unknown) fabric_sha=([a-f0-9]{64}|unknown) "
+        r"pe=([a-z]+) module=([a-z]+)$", log, re.M)
+    if len(stack) == 2 and {s[0] for s in stack} == {"0", "1"}:
+        row["rank_stack"] = [list(v) for v in sorted(stack)]
+        row["mpi_family"] = agree([s[1] for s in stack])
+
+
 def interpret(row, log, rc):
+    # Strip only recognized two-task launcher prefixes in private log copies.
+    log = re.sub(r"^(?:[01]:\s*|\[[01]\]\s*)", "", log, flags=re.M)
     flags = set(re.findall(r"^host_fips=(\S+) require_host_fips=1$", log, re.M))
     if flags in ({"0"}, {"1"}):
         row["host_fips"] = flags.pop()
@@ -115,8 +154,12 @@ def interpret(row, log, rc):
     modes = set(re.findall(r"^overlay_mode=(\S+)$", log, re.M))
     expected = {"driver"} if row["overlay"] == "driver" else {"auto", "site"}
     stage = row["stage"]
+    portable = row.get("scope", "portable") == "portable"
+    nonmpi = row.get("scope") == "nonmpi"
+    if portable or nonmpi:
+        observations(row, log)
     nodes, ranks, total = COUNTS[stage]
-    if row.get("scope") == "smoke":
+    if row.get("scope") == "smoke" or nonmpi:
         ranks = total = 0
     marker = "PORTABLE_RESULT=PASS stage={} sif_sha256={} nodes={} ranks={} sum={}".format(
         stage, row["sif_sha256"], nodes, ranks, total)
@@ -127,9 +170,18 @@ def interpret(row, log, rc):
         row["reason"] = "Overlay changed during execution"
     elif rc or not lines or lines[-1] != marker or sum(s.startswith("PORTABLE_RESULT=") for s in lines) != 1:
         row.update(result="FAIL", reason="Workload failed or completion evidence missing")
-    elif stage in ("python", "https") and "ca_sha256" not in row:
+        if "Expected one MPI world" in log:
+            row["reason"] = "MPI did not form a two-rank world. Check launcher and PMI compatibility."
+        elif "error while loading shared libraries" in log or "cannot load MPI library" in log:
+            row["reason"] = "A required library could not load. Check ABI, binds and dependencies."
+    elif (stage in ("python", "https") or nonmpi) and "ca_sha256" not in row:
         row.update(result="FAIL", reason="CA bundle evidence missing or inconsistent")
     else:
+        if portable and stage in ("one", "two"):
+            row["collective"] = "PASS"
+            if not fleet["target_met"](row):
+                row.update(result="FAIL", reason="Collective passed. Requested MPI stack unconfirmed on both ranks.")
+                return
         row.update(result="PASS", reason="Workload completed", nodes=nodes, ranks=ranks, sum=total)
 
 
@@ -150,7 +202,9 @@ def run(site, role, stage):
                test_sha256=test_digest(), overlay=overlay, host_fips="unknown", mpi_family="unknown",
                **platform_fields())
     trial = Path(tempfile.mkdtemp(prefix="application.", dir=str(work)))
-    if row["scope"] != "portable" and stage in ("one", "two"):
+    if row["scope"] in ("portable", "nonmpi"):
+        row["mpi_target"] = os.environ.get("FLEET_MPI_MODE", "observe")
+    if row["scope"] in ("smoke", "control") and stage in ("one", "two"):
         require(record["images"][0]["sha256"] == expected, "Compute control differs from login control")
     if stage == "https":
         row["wheel_source"] = "site mirror" if os.environ.get("PORTABLE_WHEEL_URL") else "public"

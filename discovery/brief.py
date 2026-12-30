@@ -150,6 +150,15 @@ def overview(snapshot):
         yield ('<div class="callout pending"><strong>Cross-site testing remains open.</strong> '
                'Use the same application image, test version and runtime role on two or more sites. '
                'Confirm offline Python installation and MPI on one and two nodes.</div>')
+    if snapshot.get("stack_count"):
+        yield ("<p><strong>Host Cray MPICH and libfabric</strong> matched both ranks in "
+               "{} of {} current MPI tests. These counts measure library selection. Transport remains a separate test.</p>").format(
+                   snapshot["host_cray"], snapshot["stack_count"])
+    if snapshot.get("crypto_count"):
+        yield ("<p><strong>FIPS checks</strong> across {} current application tests. The separate Go control "
+               "passed inside the image in {}. Python reported both FIPS defaults on in {} and at least one "
+               "off in {}. Other readings are mixed or incomplete.</p>").format(
+                   snapshot["crypto_count"], snapshot["go_in_image"], snapshot["python_on"], snapshot["python_off"])
 
 
 def document(snapshot, summary, report):

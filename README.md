@@ -14,17 +14,23 @@ The kit uses no sudo and changes no system packages. Use **one alias per real sy
 
 Use an ordinary account on the Linux login host. Start outside an allocation, in a project directory shared with compute nodes. Keep the preloaded environment. You need Bash, Python 3.6+, executable private storage and permission to run small checks here. No existing Apptainer installation is required for the source build.
 
+**Start without MPI.** The first two blocks below keep MPI out of the tests. They exercise container startup, Python and FIPS on login and compute nodes. After reviewing those results, follow [the separate Cray MPI checks](#test-mpi-and-fips-on-cray) with the same SIF.
+
 ### Build the common image on one system
 
-**On the first system only**, paste this in the existing kit directory. Keep the alias you already use for that system. This starts a fresh three-way comparison and preserves previous trials. It picks a verified non-setuid builder, makes one Python and MPICH SIF from pinned inputs and tests it under every eligible runtime. You do not need a base SIF or a definition file.
+**On the first system only**, paste this in the existing kit directory. Keep the alias you already use for that system. This starts a fresh three-way comparison and preserves previous trials. It picks a verified non-setuid builder, makes one Python and MPICH SIF from pinned inputs and tests it under every eligible runtime. You do not need a base SIF or a definition file. The MPI packages are staged for later use. The first run skips MPI linking, imports, initialization and collectives.
 
 **The default run requests two batch jobs** with two tasks each, up to ten minutes per job. The first uses one node and the second uses two. The login-only alternative below lets you defer both jobs.
 
 ```bash
 git pull --ff-only &&
 export WORKDIR &&
-./fleet auto site01 --build-image
+FLEET_HTTPS=1 ./fleet auto site01 --build-image --no-mpi
 ```
+
+The login tests install a pinned Python wheel offline and then try a certificate-verified HTTPS download. Set `CA_BUNDLE` in `site.local.sh` for a combined public system and DoD trust bundle if needed. Omit `FLEET_HTTPS=1` to skip the live download. A verified public download tests public trust. For DoD trust use the [site endpoint option](#run-one-application-image-across-sites).
+
+On compute nodes the kit uses `srun --mpi=none` or `pbsdsh`. It runs two independent tasks on one node and then one task per node on two nodes. It verifies the small shell control and repeats the offline Python install and crypto checks against the common SIF on each task. No compute internet is needed. Look for **Compute Python without MPI**, **FIPS evidence inside the application image** and **Local controls** in the report. The MPI columns stay untested.
 
 <details>
 <summary>Build and test on the login host now, submit later</summary>
@@ -34,7 +40,7 @@ Use this block in place of the default run.
 ```bash
 git pull --ff-only &&
 export WORKDIR &&
-./fleet auto site01 --build-image --login-only
+FLEET_HTTPS=1 ./fleet auto site01 --build-image --no-mpi --login-only
 ```
 
 When ready, submit the saved trial without repeating the build.
@@ -62,20 +68,84 @@ Place the transferred directory at `dist/common/` in this checkout. Paste the or
 
 ```bash
 export WORKDIR &&
-./fleet auto site02 --use-image
+FLEET_HTTPS=1 ./fleet auto site02 --use-image --no-mpi
 ```
 
 `--use-image` never builds the application. Missing or changed inputs stop the run. `--build-image` also checks and reuses an existing bundle. It never replaces it. Keep a separate checkout for another image version. Without `COMMON_SHA256`, the kit trusts the transferred sidecar as the source of the expected digest. Keep `RESEARCH_SIF` and `RESEARCH_SHA256` unset for these two commands. The host comparison still builds Apptainer itself on each machine.
 
 | Command from the kit directory | What happens |
 | --- | --- |
-| `./fleet auto site01 --plan` | Detect OS, scheduler, compiler, Linux headers, Go, libseccomp metadata, scratch and FIPS status. Runs small local probes. No downloads, Apptainer build or submission. |
+| `FLEET_MPI_MODE=defer ./fleet auto site01 --plan` | Detect OS, scheduler, compiler, Linux headers, Go, libseccomp metadata, scratch and FIPS status. The plan runs small local probes. It skips MPI linking in deferred mode. No downloads, Apptainer build or submission. |
+| `./fleet auto site01 --build-image --no-mpi` | Build or reuse the application image and run the non-MPI tests on login and compute. Add `FLEET_HTTPS=1` before the command for an HTTPS test. |
 | `./fleet auto site01 --login-only` | Start a new comparison, stage inputs and prepare the Python and MPI tests. Stop before submitting jobs. |
 | `./fleet auto site01` | Test local controls or a separately configured SIF. Use the explicit image flags above for the shared bundle. The second job waits for the first to finish, even if one test failed. |
 | `./fleet status site01` | Show the latest saved stages and refresh local reports. This reads files. Use the scheduler to check a job that has no completion record. |
 | `./fleet auto site01 --resume` | Use the last automatic comparison and submit only missing jobs after a login-only run or a corrected scheduler rejection. It does not rebuild or repeat accepted jobs. |
 
 **After the jobs**, [collect results across systems](#collect-results-across-systems). Open **`fleet-results/REPORT.html`** locally for the overview and supporting evidence. Use your browser's Print command to save a PDF. Each worker refreshes the reports and leaves private logs in the printed evidence directory. A partial run can return a nonzero exit even when jobs were submitted. Check status before starting another run. Keep the kit and workload settings unchanged until both jobs finish.
+
+### Compare compilers across systems
+
+`FLEET_GCC` selects an explicit absolute compiler for the private Apptainer build. Otherwise the kit takes the first `gcc` on `PATH` after site settings load. It compiles, links and executes a small C program. It also checks any configured `FLEET_GCC_MIN`. That optional setting applies only to building Apptainer. The tool does not search for the newest GCC.
+
+The plan compares `/usr/bin/gcc`, `gcc` on PATH, the selected build compiler and the backends of the original `cc` and `mpicc` wrappers. `MPICC` overrides the last wrapper. It checks compiler macros before relying on a version string. The default plan additionally tries to link a tiny MPI program with each wrapper, without launching it. The link check is informational. Use this block to omit MPI linking before and after a module change.
+
+```bash
+export WORKDIR &&
+FLEET_MPI_MODE=defer ./fleet auto site01 --plan
+```
+
+The report from actual trials records these settings per site and shows the newest exact module versions visible in common across current Cray inventories. A plan only prints local evidence. The [CPE release selector](https://h41374.www4.hpe.com/docs/25.09/getting_started/CPE-General-User-Guide-CSM.html), `craype` compiler driver, GNU compiler and Cray MPI versions are distinct. The visible intersection can miss hidden modules and does not establish that the modules work together.
+
+For example, HPE lists GNU 11.2 or later on [RHEL 9.6](https://h41374.www4.hpe.com/docs/25.09/release_notes/rhel_9_6_release_notes.html) and GNU 12.3 or later on [SLES 15 SP7](https://h41374.www4.hpe.com/docs/25.09/release_notes/sles_15_7_release_notes.html) for Cray MPI 9.0.1 in CPE 25.09. Use the release notes for each actual OS and MPI pair. An application built elsewhere also needs a compatible ABI. A version in a library directory alone cannot establish which compiler was used.
+
+### Test MPI and FIPS on Cray
+
+**1. Inspect the login environment.** From the existing checkout, keep your current site alias. The plan runs local prerequisite probes, reads the host FIPS flag, checks for a transferred bundle and lists the visible programming environment, Cray module and library candidates. It does not change modules, contact a scheduler, build Apptainer or run a container. A missing compiler can make the plan return nonzero even when another runtime is usable.
+
+```bash
+git pull --ff-only &&
+export WORKDIR &&
+FLEET_MPI_MODE=bundled ./fleet auto site01 --plan
+```
+
+**2. Test the bundled MPI after the non-MPI trial.** This starts a fresh runtime comparison with the existing SIF, runs the Python installation, attempts a certificate-verified download on login and requests both Slurm or PBS jobs. Omit `FLEET_HTTPS=1` for offline Python installation only. To defer submissions, append `--login-only` and later run `./fleet auto site01 --resume`.
+
+```bash
+export WORKDIR &&
+FLEET_MPI_MODE=bundled FLEET_HTTPS=1 ./fleet auto site01 --use-image
+```
+
+**3. Read the evidence.** After the jobs finish, use the command below and open `fleet-results/REPORT.html`. The one-node job places two ranks on one host. The two-node job puts one rank on each of two hosts. Both verify the same SIF digest, nonzero UID, rank count, placement and a sum of 3. Each rank checks its own host policy. A pair of disconnected singletons fails.
+
+```bash
+export WORKDIR &&
+./fleet status site01
+```
+
+| Report section | How to read it |
+| --- | --- |
+| **Which MPI actually ran** | A passing collective and confirmed libraries are separate facts. `host` requires the same device, inode and SHA-256 as a reference on that compute host. `bundled` requires the expected image path and the pinned wheel's library digest. Missing or conflicting evidence stays visible. |
+| **Runtime libraries by compute rank** | Check both ranks for the MPI family, source, libfabric mapping, launcher, programming environment, ABI module and full digests. The kit traces the version symbol through mpi4py's loaded extension and its executable memory mapping. A filename or loaded module alone cannot establish selection. |
+| **FIPS evidence inside the application image** | The host flag must be 1. When the private build produced a verified Go control, the kit executes it separately inside the same SIF using each runtime. It checks that program's FIPS status and SHA-256 known answer. See [Go's FIPS guide](https://go.dev/doc/security/fips140). The login history shows the Apptainer binaries' build metadata separately. |
+| **Crypto observations by workload** | Python checks its hash and TLS libraries' FIPS defaults, a SHA-256 known answer, TLS client setup and the login CA bundle. `0` means off. `unknown` can indicate hidden symbols. `mixed` means the ranks differ. See [OpenSSL default properties](https://docs.openssl.org/3.5/man3/EVP_set_default_properties/). Only the HTTPS stage exercises a live TLS connection. Use a [site endpoint](#run-one-application-image-across-sites) with a known DoD chain for DoD trust. |
+
+**What a pass means.** The checks establish whether these workloads run on hosts with FIPS enabled. Each application has its own crypto libraries. Python can install a wheel and pass its hash test while reporting FIPS off. A successful Go control does not attest the running CLI, starter or Python process. The report preserves separate findings even if the workload passes.
+
+**Launcher choice.** With `FLEET_MPI_MODE=bundled` the kit selects the common image's MPICH 4.1.3. If Slurm advertises `pmi2` at job time it tries that plugin, unless you configured `SRUN_MPI` or `MPI_LAUNCHER`. Otherwise it uses the scheduler default. Direct launch requires a compatible process manager. A working local `mpiexec` does not establish [Slurm PMI compatibility](https://slurm.schedmd.com/mpi_guide.html). PBS uses the site `mpiexec` by default. Check the private log for a singleton or initialization error.
+
+**4. Test the site MPI separately when the site configuration is ready.** An ordinary run uses `FLEET_MPI_MODE=observe` and records the actual libraries without requiring a specific MPI. The stricter `cray` setting below requires the Cray MPI family, a host MPI symbol and a host libfabric mapping on both ranks with matching digests. It enables HPE's [MPICH_OFI_VERBOSE](https://cpe.ext.hpe.com/docs/26.03/mpt/mpich/intro_mpi.html) for the private rank logs. Check the provider there. A mapped libfabric cannot prove CXI traffic or bandwidth. This setting checks the connection you configure. It does not guess a compiler or install the Cray stack.
+
+- **CPE systems with the ABI module.** [HPE's MPICH ABI instructions](https://cpe.ext.hpe.com/docs/25.09/mpt/mpich/intro_mpi.html#using-mpich-abi-compatibility) require a dynamically linked compatible application, OS and compiler environment. Use the compatible `PrgEnv-*` for that application, often `PrgEnv-gnu` for a GNU build. The compiler used to build Apptainer does not select the application's ABI. Where supported, replace the loaded `cray-mpich` module with `module swap cray-mpich cray-mpich-abi`. Put site-specific module commands in `site.local.sh` so the batch worker repeats them. Check [mpi4py's Cray guidance](https://mpi4py.readthedocs.io/en/stable/install.html#hpe-cray-os).
+- **SUPS systems.** Follow the site's [compiler-specific Cray MPICH packaging](https://cpe.ext.hpe.com/docs/latest/sups/docs/user/cray-mpich.html) and [container integration](https://cpe.ext.hpe.com/docs/latest/sups/docs/user/sups-utility.html). The SUSE OS alone does not identify the programming stack. This kit creates a generic application SIF. It does not supply HPE libraries or automatically invoke `hpc-container-wrapper`. If the site requires that wrapper or a vendor base, establish that integration separately. A Cray library shipped only inside a vendor image will not count as host injection.
+- **Expose the libraries.** Use the site's read-only `MPI_BINDS`, `MPI_LIBDIRS` and launcher settings in `portable.local.sh` as [described below](#run-one-application-image-across-sites). Account for PMI, XPMEM, libfabric, its provider and any site dependencies. The host lookup checks module paths, bind sources and standard library directories. To require a specific pair, set `FLEET_HOST_MPI` and `FLEET_HOST_FABRIC` in that file to the exact absolute host library filenames. These are comparison references, not additional mounts. Keep host paths private.
+
+After the first trial finishes, use the existing bundle for the second comparison. The saved history preserves the earlier run. The MPI target is part of the test identity, so a bundled run cannot supply the missing half of a Cray run.
+
+```bash
+export WORKDIR &&
+FLEET_MPI_MODE=cray FLEET_HTTPS=1 ./fleet auto site01 --use-image
+```
 
 ### What the automatic run handles
 

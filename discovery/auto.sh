@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Sourced only by fleet auto, its batch workers and status.
-# shellcheck disable=SC1091,SC2154,SC2034,SC2031
+# shellcheck disable=SC1091,SC2154,SC2034,SC2030,SC2031
 source scripts/release.sh
 source scripts/build.sh
 source scripts/mpi.sh
@@ -23,6 +23,10 @@ fleet_dispatch() {
         export BASELINE_SHA256
         BASELINE_SHA256=$(<"$session/baseline.sha256")
         [[ $BASELINE_SHA256 =~ ^[0-9a-f]{64}$ ]] || die "Missing login baseline."
+        if [[ -s $session/mpi-mode ]]; then
+            FLEET_MPI_MODE=$(<"$session/mpi-mode")
+            [[ $FLEET_MPI_MODE =~ ^(observe|bundled|cray|defer)$ ]] || die "Invalid saved MPI target."
+        fi
     fi
     if [[ $operation == status ]]; then
         fleet_status
@@ -46,6 +50,10 @@ fleet_dispatch() {
     if [[ $option == --build-image || $option == --use-image ]]; then
         image_action=$option
         option=${4:-}
+        if [[ $option == --no-mpi ]]; then
+            FLEET_MPI_MODE=defer
+            option=${5:-}
+        fi
         [[ -z ${RESEARCH_SIF:-}${RESEARCH_SHA256:-} ]] ||
             die "Choose the common bundle or custom RESEARCH_SIF settings, not both."
         export COMMON_SHA256
@@ -60,6 +68,9 @@ fleet_dispatch() {
         exit
     fi
     [[ ${FLEET_HTTPS:-0} =~ ^[01]$ ]] || die "Use FLEET_HTTPS=0 or 1."
+    if [[ $option != --plan && $FLEET_MPI_MODE != observe && -z $image_action && -z ${RESEARCH_SIF:-} ]]; then
+        die "Use --build-image or --use-image for a specific MPI target."
+    fi
     unset FLEET_RPM_ORIGIN
     original_path=$PATH
     original_cc=${CC:-}
@@ -68,18 +79,38 @@ fleet_dispatch() {
 fleet_prepare() {
     echo "$alias_id" > "$session/alias"
     echo "$FLEET_SCHEDULER" > "$session/scheduler"
+    echo "$FLEET_MPI_MODE" > "$session/mpi-mode"
     echo "Detected $os_id $os_version $arch. Scheduler $FLEET_SCHEDULER."
     fleet_prereqs > "$session/prereqs.log" 2>&1
     grep -E '^(session_exec|scratch_rejected|selected_build_tmpdir|selected_go|selected_gcc|gcc_version|libseccomp_plan|missing_tool|build_prerequisite|fleet_build_ready)=' "$session/prereqs.log" || :
     if [[ $FLEET_BUILD_READY == 0 ]]; then
         echo "Source build blocked. Set FLEET_GCC to a working GCC path for compiler issues. Other runtimes remain independent."
     fi
-    if [[ -n $image_action ]]; then
+    # fleet_gcc put the tested GCC ahead of cc for mconfig. Inspect the
+    # original site wrappers, without changing the private build environment.
+    (
+        export PATH=$original_path FLEET_GCC FLEET_GCC_MIN MPICC
+        if [[ -n $original_cc ]]; then export CC=$original_cc; else unset CC; fi
+        (
+            set +u
+            if type module >/dev/null 2>&1; then
+                module -t avail cpe craype gcc gcc-native cray-mpich 2>&1 || :
+            fi
+        ) | python3 -I -S discovery/toolchain.py "$session/toolchain.json"
+    ) || echo "Additional site compiler observations incomplete."
+    python3 -I -S discovery/stack.py plan
+    if [[ $FLEET_MPI_MODE == defer ]]; then
+        echo "MPI deferred. Compute jobs check shell and offline Python independently on each host."
+    fi
+    if [[ $option == --plan && -e $ROOT/dist/common ]]; then
+        (source discovery/common.sh; common_verify "$ROOT/dist/common")
+        echo "Shared application bundle verified. Choose --use-image for the actual run."
+    elif [[ -n $image_action ]]; then
         echo "Application $image_action in dist/common. An existing bundle will be verified and reused."
     elif [[ -n ${RESEARCH_SIF:-}${RESEARCH_SHA256:-} ]]; then
         echo 'Workload selection: pinned application SIF. A failed checksum stops application tests.'
     else
-        echo 'Workload selection: local controls. Supply RESEARCH_SIF and RESEARCH_SHA256 for cross-site image evidence.'
+        echo 'Local controls only. Use --build-image once and --use-image elsewhere for shared Python and MPI.'
     fi
     if [[ $option == --plan ]]; then
         echo "Preview only. No downloads, Apptainer builds or submissions."
@@ -90,16 +121,18 @@ fleet_prepare() {
         elif [[ $FLEET_OFFLINE == 1 ]]; then echo "Offline: provide a signed native package."
         elif [[ $os_id == sles* || $os_id == opensuse* ]]; then echo "RPM selection: try Zypper download."
         else echo "RPM selection: try DNF download on a supported EL host, or supply a signed native package."; fi
-        for cmd in apptainer mksquashfs squashfuse_ll squashfuse rpm rpm2cpio cpio mpicc cc srun mpiexec; do
-            printf '%s=%s\n' "$cmd" "$(type -P "$cmd" || echo absent)"
+        for cmd in apptainer mksquashfs squashfuse_ll squashfuse rpm rpm2cpio cpio mpicc cc srun mpiexec hpc-container-wrapper; do
+            printf '%s=%s\n' "$cmd" "$(PATH=$original_path; type -P "$cmd" || echo absent)"
         done
         echo "Compute plan: two tasks on one node, then one per node on two nodes."
         if [[ $FLEET_SCHEDULER == ambiguous ]]; then echo "Set FLEET_SCHEDULER=slurm or pbs."; fi
         if [[ $FLEET_SCHEDULER == none ]]; then echo "No compute submissions planned."; fi
         if ! (host_policy) > "$session/policy.log" 2>&1; then
+            cat "$session/policy.log"
             echo "Host FIPS check failed. See policy.log."
             exit 1
         fi
+        cat "$session/policy.log"
         [[ $FLEET_BUILD_READY == 1 ]] || exit 1
         exit 0
     fi
@@ -147,7 +180,7 @@ fleet_helper() {
 fleet_inputs() {
     local f
     sha256sum fleet check discovery/*.sh discovery/*.py scripts/*.sh src/*.py src/mpi.c
-    for f in site.local.sh portable.local.sh "$session"/{control,roles,application,local}; do
+    for f in site.local.sh portable.local.sh "$session"/{control,roles,application,local,mpi-mode,go-control}; do
         if [[ -f $f ]]; then sha256sum "$f"; else echo "absent $f"; fi
     done
 }
@@ -168,6 +201,11 @@ fleet_roles() {
 fleet_each() {
     local scope=$1 stage=$2 role result=0
     export FLEET_TEST_SCOPE=$scope
+    unset FLEET_PROBE FLEET_PROBE_SHA
+    if [[ ( $scope == portable || $scope == nonmpi ) && -s $session/go-control ]]; then
+        export FLEET_PROBE=$session/source/fips-check FLEET_PROBE_SHA
+        FLEET_PROBE_SHA=$(<"$session/go-control")
+    fi
     while read -r role; do
         unset FLEET_HELPER_DIR
         if [[ $role == build && -f $session/source/squashfuse.sha256 ]]; then
@@ -315,7 +353,11 @@ fleet_worker() {
         mapfile -t app < "$session/application"
         RESEARCH_SIF=${app[0]}
         RESEARCH_SHA256=${app[1]}
-        fleet_each portable "$stage" || rc=1
+        if [[ $FLEET_MPI_MODE == defer ]]; then
+            fleet_each nonmpi "$stage" || rc=1
+        else
+            fleet_each portable "$stage" || rc=1
+        fi
     elif [[ -f $session/local ]]; then
         if [[ ! -s $mpi/mpi.sha256 ]]; then
             mpi=$session/mpi-$stage
@@ -357,6 +399,14 @@ fleet_continue() {
     export PATH=$original_path
     if [[ -n $original_cc ]]; then export CC=$original_cc; else unset CC; fi
     unset SIF SIF_SHA256
+    if [[ $(<"$session/compile") == PASS && -f $session/source/installation.sha256 &&
+          -x $session/source/fips-check && ! -L $session/source/fips-check ]]; then
+        local pinned
+        pinned=$(awk -v file="$session/source/fips-check" '$2 == file {print $1}' "$session/source/installation.sha256")
+        [[ $pinned =~ ^[a-f0-9]{64}$ ]] || die "Missing bound Go control identity."
+        verify "$session/source/fips-check" "$pinned"
+        echo "$pinned" > "$session/go-control"
+    fi
     if [[ -n $image_action ]]; then
         echo "Preparing the shared Python and MPICH image"
         if ! bash discovery/common.sh "$session" "$image_action" > "$session/common.log" 2>&1; then

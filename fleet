@@ -8,7 +8,7 @@ export ROOT
 die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
 usage() {
     echo 'Usage: ./fleet auto SITE [--plan|--login-only|--resume] | status SITE'
-    echo '       ./fleet auto SITE --build-image|--use-image [--login-only]'
+    echo '       ./fleet auto SITE --build-image|--use-image [--no-mpi] [--login-only]'
     echo '       ./fleet run SITE | collect SITE | report [record.json ...]'
     echo '       ./fleet gather [--plan|--pull] [SITE ...]'
     echo '       ./fleet app SITE system|rpm|build python|https|one|two'
@@ -22,7 +22,8 @@ case ${1:-} in
            $3 =~ ^(system|rpm|build)$ && $4 =~ ^(python|https|one|two)$ ]] || { usage >&2; exit 2; } ;;
     auto) [[ $# -ge 2 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ &&
               ( $# == 2 || $# == 3 && $3 =~ ^--(plan|login-only|resume|build-image|use-image)$ ||
-                $# == 4 && $3 =~ ^--(build-image|use-image)$ && $4 == --login-only ) ]] ||
+                $3 =~ ^--(build-image|use-image)$ && ( $# == 4 && $4 =~ ^--(no-mpi|login-only)$ ||
+                  $# == 5 && $4 == --no-mpi && $5 == --login-only ) ) ]] ||
               { usage >&2; exit 2; } ;;
     worker) [[ $# == 5 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ && $4 =~ ^[a-f0-9]{64}$ &&
                 $5 =~ ^(one|two)$ ]] || die "Use the generated batch script." ;;
@@ -53,6 +54,13 @@ WORK=$(cd "$WORK" && pwd -P)
     die "Use an owner-only WORK directory."
 export WORK
 unset FLEET_TEST_SCOPE FLEET_HELPER_DIR FLEET_LOCAL_MPI FLEET_LOCAL_MPI_SHA FLEET_GO_READER
+unset FLEET_PROBE FLEET_PROBE_SHA
+export FLEET_HOST_MPI FLEET_HOST_FABRIC
+export FLEET_MPI_MODE=${FLEET_MPI_MODE:-observe}
+[[ $FLEET_MPI_MODE =~ ^(observe|bundled|cray|defer)$ ]] || die "Use FLEET_MPI_MODE=observe, bundled, cray or defer."
+if [[ $operation == app && $FLEET_MPI_MODE == defer && $4 =~ ^(one|two)$ ]]; then
+    die "Use auto with --no-mpi for non-MPI compute tests."
+fi
 if [[ $operation =~ ^(auto|worker|status)$ ]]; then
     source discovery/auto.sh
     fleet_dispatch "$@"
