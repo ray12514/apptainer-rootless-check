@@ -10,6 +10,8 @@
 
 The kit uses no sudo and changes no system packages. Use **one alias per real system** throughout. Keep the same alias when you rerun a system. The GitHub examples are for the connected proof of concept. For internal GitLab and staged inputs, use [the internal workflow](#use-an-internal-copy).
 
+Already have a proof image? [Check the system Apptainer for fuse2fs and gocryptfs messages](#quick-squashfs-check) without starting a fleet run.
+
 ## Start here for an automatic run
 
 Use an ordinary account on the Linux login host. Start outside an allocation, in a project directory shared with compute nodes. Keep the preloaded environment. You need Bash, Python 3.6+, executable private storage and permission to run small checks here. No existing Apptainer installation is required for the source build.
@@ -387,6 +389,49 @@ Keep the generic kit in your internal GitLab. Distribute the same reviewed revis
 1. On a connected staging host run `./check fetch --seccomp --python`. Add `--go` if using the staged Go option. Transfer the verified source archives and pinned wheels to each kit's `dist/`.
 2. For EPEL 9 x86_64 stage `apptainer-1.6.1-1.el9.x86_64.rpm` and `RPM-GPG-KEY-EPEL-9` in `dist/` or set `FLEET_RPM_DIR` to their directory. For another channel use the local RPM and digest settings above.
 3. Set `export FLEET_OFFLINE=1` before `./fleet auto site02` or `./fleet run site02` to use staged inputs. It skips the automatic source, package and wheel downloads and disables the optional HTTPS test. For automatic fallback on x86_64 include `--go --squashfuse` in the staging command. Standalone `./check fetch` is an explicit download command. File-only reporting remains available everywhere.
+
+## Quick SquashFS check
+
+Paste this block into Bash on the login node. It uses the existing kit and its original plain `work/proof.sif`. No Git pull, rebuild, download or job submission is needed. To compare systems with the same trusted SIF, set `QUICK_SIF` to its absolute path before pasting and compare the printed SHA-256 values.
+
+```bash
+(
+  cd "$HOME/apptainer-rootless-check" || exit 1
+  if [[ -f site.local.sh ]]; then source ./site.local.sh || exit 1; fi
+  app=${SYSTEM_APPTAINER:-$(type -P apptainer)}
+  img=${QUICK_SIF:-${WORK:-$PWD/work}/proof.sif}
+  [[ -x "$app" ]] || { echo "Check SYSTEM_APPTAINER or PATH"; exit 1; }
+  [[ -f "$img" ]] || { echo "Missing proof.sif. Set QUICK_SIF to a trusted local SIF."; exit 1; }
+
+  echo "System executable = $app"
+  "$app" version || exit 1
+  printf 'Kernel FIPS flag = '
+  cat /proc/sys/crypto/fips_enabled 2>/dev/null || echo unknown
+
+  lib=$("$app" buildcfg LIBEXECDIR 2>/dev/null) || lib=
+  for helper in fuse2fs gocryptfs; do
+    bundled=unknown
+    if [[ $lib == /* ]]; then
+      bundled=no
+      if [[ -x "$lib/apptainer/bin/$helper" ]]; then bundled=yes; fi
+    fi
+    echo "$helper  bundled=$bundled  PATH=$(type -P "$helper" || echo absent)"
+  done
+
+  list=$("$app" sif list "$img") || exit 1
+  echo "$list"
+  [[ $list == *'FS (Squashfs/*System/'* ]] || { echo "Skipping non-plain or unknown image"; exit 1; }
+  sha256sum -- "$img" || exit 1
+  rc=0
+  "$app" exec "$img" /bin/sh -c 'echo CONTAINER_SUCCESS' || rc=$?
+  echo "Exit code = $rc"
+  exit "$rc"
+)
+```
+
+**Pass** means you see both `CONTAINER_SUCCESS` and `Exit code = 0`. The [two INFO messages](https://github.com/apptainer/apptainer/issues/3484) concern EXT3 mounts through `fuse2fs` and [encrypted images using `gocryptfs`](https://apptainer.org/docs/user/1.5/encryption.html). Neither helper is needed for this plain SquashFS test. Those messages alone do not indicate a FIPS failure. If execution fails, keep the first fatal error and exit code.
+
+The helper rows check the installation's bundled directory and your shell PATH. Apptainer may have additional search paths. Finding a helper does not prove an encrypted image will run. This check covers only execution of the selected plain image with `/bin/sh`.
 
 ## Why the upgrade became difficult
 
