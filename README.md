@@ -10,7 +10,7 @@
 
 The kit uses no sudo and changes no system packages. Use **one alias per real system** throughout. Keep the same alias when you rerun a system. The GitHub examples are for the connected proof of concept. For internal GitLab and staged inputs, use [the internal workflow](#use-an-internal-copy).
 
-For a quick check, [see which RPM supplies each helper](#which-rpm-supplies-the-helpers) or [run an existing SquashFS image](#quick-squashfs-check). Both are separate from the fleet run.
+For a quick check, [see which RPM supplies each helper](#which-rpm-supplies-the-helpers), [run an existing SquashFS image](#quick-squashfs-check) or [compare EPEL 1.5.3](#compare-epel-153). These checks are separate from the fleet run.
 
 ## Start here for an automatic run
 
@@ -476,6 +476,24 @@ Paste this block into Bash on the login node. It uses the existing kit and its o
 **Pass** means you see both `CONTAINER_SUCCESS` and `Exit code = 0`. The [two INFO messages](https://github.com/apptainer/apptainer/issues/3484) concern EXT3 mounts through `fuse2fs` and [encrypted images using `gocryptfs`](https://apptainer.org/docs/user/1.5/encryption.html). Neither helper is needed for this plain SquashFS test. Those messages alone do not indicate a FIPS failure. If execution fails, keep the first fatal error and exit code.
 
 The helper rows check the installation's bundled directory and your shell PATH. Apptainer may have additional search paths. Finding a helper does not prove an encrypted image will run. This check covers only execution of the selected plain image with `/bin/sh`.
+
+## Compare EPEL 1.5.3
+
+On **EL9 x86_64 only**, run the same existing plain SIF with the site executable and Fedora's `apptainer-1.5.3-1.el9.x86_64`. This specific RPM includes `gocryptfs` and `fuse2fs` in `/usr/libexec/apptainer/bin`. Its CLI SHA-256 is `f87a7538d723c30d16f9427a4a56b0877c006bba68e5ca0556817463423e2486`. Compare that with the installed CLI hash above to see whether the binaries match. Settings and helper packages can still differ.
+
+Use your existing checkout and `work/proof.sif`, or export `QUICK_SIF` with the absolute path of a trusted unencrypted SIF containing `/bin/sh`. Update the checkout when no job is using it.
+
+```bash
+(
+  cd "$HOME/apptainer-rootless-check" &&
+  git pull --ff-only &&
+  ./quick-rpm-153
+)
+```
+
+Look for **Site PASS** and **EPEL PASS**. Each requires `CONTAINER_SUCCESS` and zero exit status. Compare any INFO or FATAL lines in `Site.log` and `EPEL.log` under the printed private directory. If preparation stops, see `package.log`. The host FIPS flag is recorded as context. This tests execution only. It leaves builds, encrypted mounts and other operating systems untested.
+
+The script checks the OS before downloading and stops on SUSE or other incompatible hosts. It gets the [exact archived RPM](https://kojipkgs.fedoraproject.org/packages/apptainer/1.5.3/1.el9/x86_64/) and [Fedora's original signing header](https://kojipkgs.fedoraproject.org/packages/apptainer/1.5.3/1.el9/data/sigcache/3228467c/x86_64/) from Koji, which stores those files separately. It checks both SHA-256 pins, restores the header, checks the complete signed RPM digest and verifies the signature against the pinned EPEL 9 key in a private RPM database. The extracted copy uses its packaged configuration. No system installation, image build, job submission or fleet run occurs. The regular `./try-rpm epel9` version stays unchanged.
 
 ## Why the upgrade became difficult
 

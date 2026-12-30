@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Standalone EL9 execution comparison. No fleet state, RPM install or image build.
+# shellcheck disable=SC1091,SC2034,SC2154
+set -eo pipefail
+umask 077
+die() { printf 'STOP %s\n' "$*" >&2; exit 1; }
+[[ $# == 0 ]] || die "Use ./quick-rpm-153 with optional QUICK_SIF=/absolute/path.sif"
+[[ $(uname -s) == Linux && $UID == "$EUID" && $EUID != 0 ]] || die "Use an ordinary Linux account."
+cd "$(dirname "$0")"
+kit=$(pwd -P)
+if [[ -f site.local.sh ]]; then source ./site.local.sh; fi
+set -u
+export LC_ALL=C
+arch=$(uname -m)
+os_id=$( . /etc/os-release; echo "$ID" )
+os_major=$( . /etc/os-release; echo "${VERSION_ID%%.*}" )
+echo "Host $os_id $os_major $arch"
+case "$os_id:$os_major:$arch" in
+    rhel:9:x86_64|rocky:9:x86_64|almalinux:9:x86_64|ol:9:x86_64) ;;
+    *) die "This historical Fedora EPEL package is only for EL9 x86_64." ;;
+esac
+for t in rpm rpm2cpio cpio sha256sum; do type -P "$t" >/dev/null || die "Missing $t"; done
+WORK=${WORK:-$kit/work}
+img=${QUICK_SIF:-$WORK/proof.sif}
+[[ $img == /* && -f $img && -r $img ]] || die "Set QUICK_SIF to the absolute path of a trusted local plain SIF."
+[[ $WORK =~ ^/[a-zA-Z0-9_./+-]+$ ]] || die "Use an absolute WORK path without spaces."
+mkdir -p "$WORK"
+[[ -O $WORK && $(stat -c %a "$WORK") =~ ^[02]?700$ ]] || die "Use a private WORK directory."
+site=${SYSTEM_APPTAINER:-$(type -P apptainer || :)}
+source scripts/release.sh
+source discovery/rpm.sh
+mode=epel9
+epel_name=apptainer-1.5.3-1.el9.x86_64.rpm
+epel_sha=d884c7e831c7b8d0595b817bc766aac631daf444ec90838e0340a4a5c07816d9
+base=https://kojipkgs.fedoraproject.org/packages/apptainer/1.5.3/1.el9
+attempt=$(mktemp -d "$WORK/quick-153.XXXXXXXX")
+prefix=$attempt/prefix
+pkg=$attempt/input.rpm
+db=(--dbpath "$attempt/keydb")
+echo "Private results $attempt"
+printf 'Kernel FIPS flag = '
+cat /proc/sys/crypto/fips_enabled 2>/dev/null || echo unknown
+sha=$(digest "$img")
+echo "SIF SHA-256 $sha"
+
+# Keep the archived inputs separate from today's EPEL comparator. Koji stores
+# the original RPM and its signed header separately. Only these exact pinned
+# inputs have the 96-byte lead and 4408-byte padded header used below.
+ROOT=$kit/dist/koji-153
+candidate=$prefix/bin/apptainer
+candidate_starter=$prefix/libexec/apptainer/bin/starter
+prepare() (
+    export TMPDIR=$attempt
+    fetch "https://dl.fedoraproject.org/pub/epel/$key_name" "$key_sha"
+    fetch "$base/x86_64/$epel_name" b5bf48e2ad85aa5adb4451894d0cfd536acf416aa65cadaea3fb153ca97fc12c
+    fetch "$base/data/sigcache/3228467c/x86_64/$epel_name.sig" d4b4b7d2a0496f4e1c75b0ed17965413da5600ae66510fc75473a8bb62ef7e9e
+    cp "$ROOT/dist/$key_name" "$attempt/$key_name"
+    verify "$attempt/$key_name" "$key_sha"
+    {
+        head -c 96 "$ROOT/dist/$epel_name"
+        cat "$ROOT/dist/$epel_name.sig"
+        tail -c +4505 "$ROOT/dist/$epel_name"
+    } > "$pkg"
+    verify "$pkg" "$epel_sha"
+    check_signature
+    inspect_payload
+    extract_payload
+    check_placement
+)
+echo "Checking Fedora EPEL 9 $epel_name"
+trap 'echo "Package check stopped. See $attempt/package.log" >&2' ERR
+prepare > "$attempt/package.log"
+trap - ERR
+grep -Ei 'signature.*: OK|^cli_version=' "$attempt/package.log"
+grep -E '/(gocryptfs|fuse2fs)$' "$attempt/actual.txt" || echo "No helper files listed"
+run_one() (
+    local label=$1 app=$2 list rc=0
+    echo "=== $label ==="
+    [[ -x $app ]] || { echo "Executable unavailable"; exit 1; }
+    if [[ $label == EPEL ]]; then candidate_env || exit 1; fi
+    sha256sum -- "$app"
+    "$app" version || exit 1
+    list=$("$app" sif list "$img") || exit 1
+    printf '%s\n' "$list" | grep -F '/*System/' || exit 1
+    [[ $list == *'FS (Squashfs/*System/'* ]] || { echo "Skipping non-plain image"; exit 1; }
+    "$app" exec "$img" /bin/sh -c 'echo CONTAINER_SUCCESS' || rc=$?
+    echo "Exit code = $rc"
+    exit "$rc"
+)
+status=0
+for label in Site EPEL; do
+    app=$site
+    if [[ $label == EPEL ]]; then app=$candidate; fi
+    if run_one "$label" "$app" 2>&1 | tee "$attempt/$label.log" &&
+        grep -Fxq CONTAINER_SUCCESS "$attempt/$label.log"; then
+        echo "$label PASS"
+    else
+        echo "$label REVIEW"
+        status=1
+    fi
+done
+[[ $(digest "$img") == "$sha" ]] || die "Image changed. Discard this comparison."
+exit "$status"
